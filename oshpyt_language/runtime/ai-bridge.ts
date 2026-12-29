@@ -390,7 +390,7 @@ export class OshpytAIBridge {
         return {
           text: "oshpyt_transformer_v1",
           code: "oshpyt_transformer_v1",
-          image: "unsupported",
+          image: "oshpyt_transformer_v1 (svg)",
           video: "unsupported",
         };
     }
@@ -594,7 +594,7 @@ export class OshpytAIBridge {
 
     const { model, tokenizer } = this.loadLocalRuntime();
     const cfg = request.generation_config ?? {};
-    const maxTokens = Math.max(1, Math.min(256, Math.floor(cfg.max_output_tokens ?? 64)));
+    const maxTokens = Math.max(1, Math.min(512, Math.floor(cfg.max_output_tokens ?? 64)));
     const temperature = Math.max(0.05, Math.min(2.0, cfg.temperature ?? 0.5));
     const topK = Math.max(1, Math.min(200, Math.floor(cfg.top_k ?? 10)));
     const topP = Math.max(0.05, Math.min(1.0, cfg.top_p ?? 0.9));
@@ -846,20 +846,44 @@ export class OshpytAIBridge {
       providerOverride && providerOverride !== "auto"
         ? providerOverride
         : this.resolveActiveProvider(env);
-    this.ensureExternalConfigured(provider, "writing new OSHPYT programs");
     const models = this.resolveModels(provider, env);
 
-    let prompt =
-      `Write a complete, clean OSHPYT v3.1 program for this task:\n${task}\n\n` +
-      `Return ONLY valid OSHPYT v3.1 source code.`;
+    const isLocal = provider === "local";
+    let prompt = isLocal
+      ? `User: ${task}\nAssistant:\n`
+      : `Write a complete, clean OSHPYT v3.1 program for this task:\n${task}\n\n` +
+        `Return ONLY valid OSHPYT v3.1 source code.`;
 
     let lastCode = "";
     let lastError = "Unknown syntax error";
     const maxAttempts = 3;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const res = await this.ask(prompt, OSHPYT_V31_LANGUAGE_SPEC, models.code, provider);
-      lastCode = stripCodeFences(res.text);
+      let rawText: string;
+      let resProvider: string = provider;
+      let resModel: string = models.code;
+
+      if (isLocal) {
+        const localRes = this.createLocalInteraction({
+          model: models.code,
+          input: prompt,
+          generation_config: {
+            max_output_tokens: 96,
+            temperature: attempt === 1 ? 0.35 : 0.55,
+            top_k: 12,
+          },
+          store: false,
+        });
+        rawText = localRes.output_text;
+        resModel = localRes.model;
+      } else {
+        const res = await this.ask(prompt, OSHPYT_V31_LANGUAGE_SPEC, models.code, provider);
+        rawText = res.text;
+        resProvider = res.provider;
+        resModel = res.model;
+      }
+
+      lastCode = stripCodeFences(rawText);
       const check = verifyOshpytSyntax(lastCode);
 
       if (check.ok) {
@@ -872,17 +896,18 @@ export class OshpytAIBridge {
           verified: true,
           attempts: attempt,
           savedPath: savePath,
-          provider: res.provider,
-          model: res.model,
+          provider: resProvider,
+          model: resModel,
           statements: check.statements,
         };
       }
 
       lastError = `${check.phase} error at ${check.line}:${check.col}: ${check.message}`;
-      prompt =
-        `Your previous OSHPYT v3.1 code failed syntax verification:\n${lastError}\n\n` +
-        `Previous code:\n\`\`\`oshpyt\n${lastCode}\n\`\`\`\n\n` +
-        `Fix the syntax error and return ONLY valid OSHPYT v3.1 source code for: ${task}`;
+      prompt = isLocal
+        ? `User: Write valid OSHPYT v3.1 code (${lastError}): ${task}\nAssistant:\n`
+        : `Your previous OSHPYT v3.1 code failed syntax verification:\n${lastError}\n\n` +
+          `Previous code:\n\`\`\`oshpyt\n${lastCode}\n\`\`\`\n\n` +
+          `Fix the syntax error and return ONLY valid OSHPYT v3.1 source code for: ${task}`;
     }
 
     throw new Error(
@@ -939,8 +964,49 @@ export class OshpytAIBridge {
       providerOverride && providerOverride !== "auto"
         ? providerOverride
         : this.resolveActiveProvider(env);
-    this.ensureExternalConfigured(provider, "image generation");
     const models = this.resolveModels(provider, env);
+
+    if (provider === "local") {
+      const localRes = this.createLocalInteraction({
+        model: models.image,
+        input: `User: Create a standalone SVG graphic for: ${prompt}\nAssistant:\n`,
+        generation_config: { max_output_tokens: 128, temperature: 0.4, top_k: 12 },
+        store: false,
+      });
+
+      let svgMarkup = stripCodeFences(localRes.output_text);
+      const svgMatch = svgMarkup.match(/<svg[\s\S]*?<\/svg>/i);
+      if (svgMatch) {
+        svgMarkup = svgMatch[0];
+      } else if (/<svg\b/i.test(svgMarkup)) {
+        svgMarkup = `${svgMarkup}</svg>`;
+      } else {
+        const safePrompt = prompt.replace(/[<>&"']/g, "").slice(0, 48);
+        const safeNote = (svgMarkup || "Local OSHPYT SVG").replace(/[<>&"']/g, "").slice(0, 56);
+        svgMarkup =
+          `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">\n` +
+          `  <rect width="640" height="360" rx="18" fill="#111827"/>\n` +
+          `  <circle cx="520" cy="110" r="64" fill="#4f8cff" opacity="0.28"/>\n` +
+          `  <circle cx="140" cy="270" r="90" fill="#3ddc97" opacity="0.18"/>\n` +
+          `  <text x="36" y="150" fill="#f3f4f6" font-family="sans-serif" font-size="24" font-weight="bold">${safePrompt}</text>\n` +
+          `  <text x="36" y="196" fill="#9ca3af" font-family="monospace" font-size="14">${safeNote}</text>\n` +
+          `</svg>\n`;
+      }
+
+      const svgPath = outPath.replace(/\.png$/i, ".svg");
+      mkdirSync(dirnameSafe(svgPath), { recursive: true });
+      const buffer = Buffer.from(svgMarkup, "utf8");
+      writeFileSync(svgPath, buffer);
+      return {
+        path: svgPath,
+        mimeType: "image/svg+xml",
+        bytes: buffer.length,
+        provider: "local",
+        model: models.image,
+      };
+    }
+
+    this.ensureExternalConfigured(provider, "image generation");
 
     if (provider === "gemini") {
       if (!env.geminiKey) {
@@ -1072,8 +1138,63 @@ export class OshpytAIBridge {
       providerOverride && providerOverride !== "auto"
         ? providerOverride
         : this.resolveActiveProvider(env);
-    this.ensureExternalConfigured(provider, "building multi-file apps");
     const models = this.resolveModels(provider, env);
+
+    if (provider === "local") {
+      const localRes = this.createLocalInteraction({
+        model: models.code,
+        input: `User: Build a standalone HTML app for: ${spec}\nAssistant:\n`,
+        generation_config: { max_output_tokens: 160, temperature: 0.4, top_k: 12 },
+        store: false,
+      });
+
+      const cleanedLocal = stripCodeFences(localRes.output_text);
+      let files: Array<{ path: string; content: string }> | undefined;
+      let summary = `Created offline app via local ${localRes.model}.`;
+
+      try {
+        const parsedLocal = JSON.parse(cleanedLocal) as {
+          summary?: string;
+          files?: Array<{ path: string; content: string }>;
+        };
+        if (Array.isArray(parsedLocal.files) && parsedLocal.files.length > 0) {
+          files = parsedLocal.files;
+          if (parsedLocal.summary) summary = parsedLocal.summary;
+        }
+      } catch {
+        // Local SFT model may emit HTML/SVG directly instead of a JSON wrapper.
+      }
+
+      if (!files) {
+        const isFullDoc = /<!doctype html|<html\b/i.test(cleanedLocal);
+        const safeSpec = spec.replace(/[<>&]/g, "");
+        const bodyContent = cleanedLocal || `<p>${safeSpec}</p>`;
+        const htmlContent = isFullDoc
+          ? bodyContent
+          : `<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8">\n  <meta name="viewport" content="width=device-width,initial-scale=1">\n  <title>${safeSpec.slice(0, 60)}</title>\n  <style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:2rem;line-height:1.5}main{max-width:720px;margin:auto;padding:1.5rem;border:1px solid #334155;border-radius:12px;background:#1e293b}</style>\n</head>\n<body>\n  <main>\n    <h1>${safeSpec.slice(0, 80)}</h1>\n    ${bodyContent}\n  </main>\n</body>\n</html>\n`;
+        files = [{ path: "index.html", content: htmlContent }];
+      }
+
+      mkdirSync(outDir, { recursive: true });
+      const written: string[] = [];
+      for (const file of files) {
+        if (!file || typeof file.path !== "string" || typeof file.content !== "string") continue;
+        const target = resolveSafeChild(outDir, file.path);
+        mkdirSync(path.dirname(target), { recursive: true });
+        writeFileSync(target, file.content, "utf8");
+        written.push(file.path);
+      }
+
+      return {
+        outDir,
+        files: written,
+        provider: "local",
+        model: localRes.model,
+        summary,
+      };
+    }
+
+    this.ensureExternalConfigured(provider, "building multi-file apps");
 
     const sys =
       `You are a software architect building clean, self-contained, offline-first web applications.\n` +

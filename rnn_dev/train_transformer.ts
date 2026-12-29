@@ -1,8 +1,9 @@
 // rnn_dev/train_transformer.ts
 
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { runTransformerTraining } from "./trainer_core.js";
+import { runTransformerTraining, runTwoStageTraining } from "./trainer_core.js";
 import type { FFNActivation } from "./transformer_lm.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -12,13 +13,9 @@ const PROJECT_ROOT =
     : path.resolve(__dirname, "..");
 
 const DEFAULT_CORPUS = path.join(PROJECT_ROOT, "data", "train.txt");
-const CORPUS_ARG = process.argv[2]
-  ? path.resolve(process.argv[2])
-  : DEFAULT_CORPUS;
+const DEFAULT_MODEL_DIR = path.join(PROJECT_ROOT, "models", "oshpyt_transformer_v1");
 
-const MODEL_DIR = path.join(PROJECT_ROOT, "models", "oshpyt_transformer_v1");
-
-const TRAIN_CONFIG = {
+const BASE_CONFIG = {
   maxVocabSize: 2048,
   contextLength: 128,
   embeddingWidth: 128,
@@ -27,28 +24,152 @@ const TRAIN_CONFIG = {
   feedForwardWidth: 512,
   activation: "gelu" as FFNActivation,
   dropout: 0.12,
-  learningRate: 0.0025,
   cosineLr: true,
-  epochs: 12,
   batchSize: 4,
   validationSplit: 0.15,
 };
 
+function parseCliArgs(argv: string[]) {
+  const args = argv.slice(2);
+  let stage: "pretrain" | "sft" | "2stage" = "pretrain";
+  let corpusPath = DEFAULT_CORPUS;
+  let sftCorpusPath = fs.existsSync(path.join(PROJECT_ROOT, "data", "distilled_sft.txt"))
+    ? path.join(PROJECT_ROOT, "data", "distilled_sft.txt")
+    : path.join(PROJECT_ROOT, "data", "oshpyt_qa_corpus.txt");
+  let modelDir = DEFAULT_MODEL_DIR;
+  let initFromDir: string | undefined;
+  let sftMask = false;
+  let epochs: number | undefined;
+  let sftEpochs: number | undefined;
+  let lr: number | undefined;
+  let sftLr: number | undefined;
+  let skipPretrainIfExists = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i];
+    if (tok === "--stage" && args[i + 1]) {
+      const val = args[++i].toLowerCase();
+      if (val === "pretrain" || val === "sft" || val === "2stage") {
+        stage = val;
+      } else {
+        throw new Error(`Invalid --stage "${val}". Expected pretrain, sft, or 2stage.`);
+      }
+    } else if (tok === "--corpus" && args[i + 1]) {
+      corpusPath = path.resolve(args[++i]);
+    } else if (tok === "--sft-corpus" && args[i + 1]) {
+      sftCorpusPath = path.resolve(args[++i]);
+    } else if (tok === "--model-dir" && args[i + 1]) {
+      modelDir = path.resolve(args[++i]);
+    } else if (tok === "--init-from" && args[i + 1]) {
+      initFromDir = path.resolve(args[++i]);
+    } else if (tok === "--epochs" && args[i + 1]) {
+      epochs = Number(args[++i]);
+    } else if (tok === "--sft-epochs" && args[i + 1]) {
+      sftEpochs = Number(args[++i]);
+    } else if (tok === "--lr" && args[i + 1]) {
+      lr = Number(args[++i]);
+    } else if (tok === "--sft-lr" && args[i + 1]) {
+      sftLr = Number(args[++i]);
+    } else if (tok === "--sft-mask") {
+      sftMask = true;
+    } else if (tok === "--skip-pretrain") {
+      skipPretrainIfExists = true;
+    } else if (!tok.startsWith("--")) {
+      corpusPath = path.resolve(tok);
+    }
+  }
+
+  return {
+    stage,
+    corpusPath,
+    sftCorpusPath,
+    modelDir,
+    initFromDir,
+    sftMask,
+    epochs,
+    sftEpochs,
+    lr,
+    sftLr,
+    skipPretrainIfExists,
+  };
+}
+
 async function main(): Promise<void> {
-  console.log(`Corpus: ${path.relative(PROJECT_ROOT, CORPUS_ARG)}`);
+  const opts = parseCliArgs(process.argv);
+
+  if (opts.stage === "2stage") {
+    console.log(
+      `[2-Stage] Pretrain corpus: ${path.relative(PROJECT_ROOT, opts.corpusPath)} | ` +
+        `SFT corpus: ${path.relative(PROJECT_ROOT, opts.sftCorpusPath)}`
+    );
+
+    const { sft } = await runTwoStageTraining(
+      {
+        pretrainCorpusPath: opts.corpusPath,
+        sftCorpusPath: opts.sftCorpusPath,
+        modelDir: opts.modelDir,
+        pretrainModelDir: opts.initFromDir,
+        skipPretrainIfExists: opts.skipPretrainIfExists,
+        ...BASE_CONFIG,
+        pretrainEpochs: opts.epochs ?? 12,
+        pretrainLearningRate: opts.lr ?? 0.0025,
+        sftEpochs: opts.sftEpochs ?? 6,
+        sftLearningRate: opts.sftLr ?? 0.0005,
+      },
+      {
+        onStageStart: (stageName, info: any) => {
+          console.log(
+            `\n--- Stage ${stageName.toUpperCase()} --- vocab=${info.config.vocabSize} ` +
+              `(sftMask=${Boolean(info.sftMasking)}), docs train=${info.trainDocuments}/val=${info.valDocuments}, ` +
+              `seq train=${info.trainSequences}/val=${info.valSequences}`
+          );
+        },
+        onEpoch: (stageName, m) => {
+          const valPart =
+            m.valLoss !== null && m.valPerplexity !== null
+              ? ` | val loss: ${m.valLoss.toFixed(4)} (ppl ${m.valPerplexity.toFixed(2)})${m.isBest ? " [best]" : ""}`
+              : "";
+          console.log(
+            `[${stageName}] Epoch ${m.epoch}/${m.totalEpochs} — train loss: ${m.trainLoss.toFixed(4)} (ppl ${m.trainPerplexity.toFixed(2)})${valPart}`
+          );
+        },
+      }
+    );
+
+    sft.model.destroy();
+    console.log(
+      `2-Stage training complete. Best SFT val loss: ${sft.bestValLoss ?? "N/A"}, ` +
+        `best SFT val ppl: ${sft.bestValPerplexity ?? "N/A"}.`
+    );
+    return;
+  }
+
+  const isSft = opts.stage === "sft";
+  const targetCorpus = isSft && opts.corpusPath === DEFAULT_CORPUS ? opts.sftCorpusPath : opts.corpusPath;
+  const initFrom = isSft ? (opts.initFromDir ?? opts.modelDir) : opts.initFromDir;
+  const sftMasking = isSft ? true : opts.sftMask;
+
+  console.log(
+    `[${isSft ? "SFT" : "Pretrain"}] Corpus: ${path.relative(PROJECT_ROOT, targetCorpus)} ` +
+      `(sftMasking=${sftMasking}${initFrom ? `, initFrom=${path.relative(PROJECT_ROOT, initFrom)}` : ""})`
+  );
 
   const result = await runTransformerTraining(
     {
-      corpusPath: CORPUS_ARG,
-      modelDir: MODEL_DIR,
-      ...TRAIN_CONFIG,
+      corpusPath: targetCorpus,
+      modelDir: opts.modelDir,
+      initFromModelDir: initFrom,
+      sftMasking,
+      ...BASE_CONFIG,
+      epochs: opts.epochs ?? (isSft ? 6 : 12),
+      learningRate: opts.lr ?? (isSft ? 0.0005 : 0.0025),
     },
     {
       onStart: (info) => {
         console.log(
           `BPE vocab=${info.config.vocabSize} (merges=${info.merges}), ` +
             `docs train=${info.trainDocuments}/val=${info.valDocuments}, ` +
-            `seq train=${info.trainSequences}/val=${info.valSequences}`
+            `seq train=${info.trainSequences}/val=${info.valSequences}, sftMask=${Boolean(info.sftMasking)}`
         );
         console.log(
           `Arch: ctx=${info.config.contextLength}, width=${info.config.embeddingWidth}, ` +

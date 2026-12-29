@@ -4,6 +4,11 @@
 #include <math.h>
 #include <omp.h>
 
+#ifdef OSHPYT_USE_CUDA
+  #include <cuda_runtime.h>
+  #include <cublas_v2.h>
+#endif
+
 #ifdef _WIN32
   #define OSHPYT_EXPORT __declspec(dllexport)
 #else
@@ -14,21 +19,272 @@
   #define __restrict __restrict__
 #endif
 
+#ifdef OSHPYT_USE_CUDA
+namespace {
+
+cublasHandle_t g_cublas_handle = nullptr;
+
+inline cublasHandle_t get_cublas() {
+    if (g_cublas_handle == nullptr) {
+        cublasCreate(&g_cublas_handle);
+    }
+    return g_cublas_handle;
+}
+
+__global__ void k_add(float* A, const float* B, int size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) A[i] += B[i];
+}
+
+__global__ void k_sub(float* A, const float* B, int size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) A[i] -= B[i];
+}
+
+__global__ void k_mul(float* A, const float* B, int size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) A[i] *= B[i];
+}
+
+__global__ void k_scale(float* data, int size, float factor) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) data[i] *= factor;
+}
+
+__global__ void k_set_point(float* data, int size, int index, float value) {
+    if (threadIdx.x == 0 && blockIdx.x == 0 && index >= 0 && index < size) {
+        data[index] = value;
+    }
+}
+
+__global__ void k_sgd(float* weights, const float* grad, int size, float lr) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) weights[i] -= lr * grad[i];
+}
+
+__global__ void k_relu(float* data, int size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size && data[i] <= 0.0f) data[i] *= 0.01f;
+}
+
+__global__ void k_relu_backward(const float* act, float* grad, int size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) grad[i] *= (act[i] > 0.0f ? 1.0f : 0.01f);
+}
+
+__global__ void k_gelu(float* data, int size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) {
+        const float x = data[i];
+        const float u = 0.7978845608f * (x + 0.044715f * x * x * x);
+        data[i] = 0.5f * x * (1.0f + tanhf(u));
+    }
+}
+
+__global__ void k_gelu_backward(const float* pre_act, float* grad, int size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < size) {
+        const float x = pre_act[i];
+        const float x2 = x * x;
+        const float u = 0.7978845608f * (x + 0.044715f * x2 * x);
+        const float t = tanhf(u);
+        const float sech2 = 1.0f - t * t;
+        const float du_dx = 0.7978845608f * (1.0f + 3.0f * 0.044715f * x2);
+        grad[i] *= 0.5f * (1.0f + t) + 0.5f * x * sech2 * du_dx;
+    }
+}
+
+__global__ void k_transpose(const float* src, float* dst, int rows, int cols) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * cols;
+    if (idx < total) {
+        int r = idx / cols;
+        int c = idx % cols;
+        dst[c * rows + r] = src[idx];
+    }
+}
+
+__global__ void k_causal_mask(float* scores, int rows, int cols) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < rows * cols) {
+        int r = idx / cols;
+        int c = idx % cols;
+        if (c > r) scores[idx] = -1e9f;
+    }
+}
+
+__global__ void k_row_softmax(float* data, int rows, int cols) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    float* row = data + r * cols;
+    float max_v = row[0];
+    for (int c = 1; c < cols; c++) {
+        if (row[c] > max_v) max_v = row[c];
+    }
+    float sum = 0.0f;
+    for (int c = 0; c < cols; c++) {
+        row[c] = expf(row[c] - max_v);
+        sum += row[c];
+    }
+    if (!isfinite(sum) || sum <= 0.0f) {
+        float uni = 1.0f / static_cast<float>(cols);
+        for (int c = 0; c < cols; c++) row[c] = uni;
+    } else {
+        for (int c = 0; c < cols; c++) row[c] /= sum;
+    }
+}
+
+__global__ void k_row_softmax_backward(const float* probs, float* grad, int rows, int cols) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const float* p_row = probs + r * cols;
+    float* g_row = grad + r * cols;
+    float dot = 0.0f;
+    for (int c = 0; c < cols; c++) dot += p_row[c] * g_row[c];
+    for (int c = 0; c < cols; c++) g_row[c] = p_row[c] * (g_row[c] - dot);
+}
+
+__global__ void k_rmsnorm_forward(
+    const float* x, const float* gamma, float* out, float* inv_rms,
+    int rows, int cols, float eps
+) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const float* xr = x + r * cols;
+    float* orow = out + r * cols;
+    float mean_sq = 0.0f;
+    for (int c = 0; c < cols; c++) mean_sq += xr[c] * xr[c];
+    float inv = rsqrtf(mean_sq / static_cast<float>(cols) + eps);
+    inv_rms[r] = inv;
+    for (int c = 0; c < cols; c++) orow[c] = xr[c] * inv * gamma[c];
+}
+
+__global__ void k_rmsnorm_backward(
+    const float* x, const float* gamma, const float* inv_rms,
+    const float* dy, float* dx, float* dgamma, int rows, int cols
+) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const float* xr = x + r * cols;
+    const float* dyr = dy + r * cols;
+    float* dxr = dx + r * cols;
+    float inv = inv_rms[r];
+    float dot = 0.0f;
+    for (int c = 0; c < cols; c++) {
+        float xh = xr[c] * inv;
+        atomicAdd(&dgamma[c], dyr[c] * xh);
+        dot += dyr[c] * gamma[c] * xh;
+    }
+    float mean_dot = dot / static_cast<float>(cols);
+    for (int c = 0; c < cols; c++) {
+        float xh = xr[c] * inv;
+        dxr[c] = inv * (dyr[c] * gamma[c] - xh * mean_dot);
+    }
+}
+
+__global__ void k_rope(
+    float* data, int rows, int head_dim, int pos_offset, float theta_base, float sign
+) {
+    int pairs = head_dim / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * pairs;
+    if (idx >= total) return;
+    int r = idx / pairs;
+    int j = idx % pairs;
+    int pos = pos_offset + r;
+    float freq = powf(theta_base, -2.0f * static_cast<float>(j) / static_cast<float>(head_dim));
+    float angle = static_cast<float>(pos) * freq;
+    float c = cosf(angle);
+    float s = sinf(angle) * sign;
+    float* row = data + r * head_dim;
+    float x0 = row[2 * j];
+    float x1 = row[2 * j + 1];
+    row[2 * j] = x0 * c - x1 * s;
+    row[2 * j + 1] = x0 * s + x1 * c;
+}
+
+__global__ void k_slice_cols(
+    const float* src, float* dst, int rows, int src_cols, int col_offset, int dst_cols
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < rows * dst_cols) {
+        int r = idx / dst_cols;
+        int c = idx % dst_cols;
+        dst[idx] = src[r * src_cols + col_offset + c];
+    }
+}
+
+__global__ void k_paste_cols(
+    const float* src, float* dst, int rows, int src_cols, int dst_cols, int col_offset
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < rows * src_cols) {
+        int r = idx / src_cols;
+        int c = idx % src_cols;
+        dst[r * dst_cols + col_offset + c] = src[idx];
+    }
+}
+
+__global__ void k_adamw_step(
+    float* param, const float* grad, float* m, float* v, int size,
+    float lr, float beta1, float beta2, float eps, float weight_decay,
+    float grad_scale, float inv_bc1, float inv_bc2
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size) return;
+    float g = grad[i] * grad_scale;
+    float mi = beta1 * m[i] + (1.0f - beta1) * g;
+    float vi = beta2 * v[i] + (1.0f - beta2) * g * g;
+    m[i] = mi;
+    v[i] = vi;
+    float m_hat = mi * inv_bc1;
+    float v_hat = vi * inv_bc2;
+    float decay = weight_decay > 0.0f ? weight_decay * param[i] : 0.0f;
+    param[i] -= lr * (m_hat / (sqrtf(v_hat) + eps) + decay);
+}
+
+inline int cuda_blocks(int n, int threads = 256) {
+    return (n + threads - 1) / threads;
+}
+
+} // namespace
+#endif
+
 extern "C" {
+
+OSHPYT_EXPORT int oshpyt_is_cuda() {
+#ifdef OSHPYT_USE_CUDA
+    int count = 0;
+    if (cudaGetDeviceCount(&count) == cudaSuccess && count > 0) {
+        return 1;
+    }
+#endif
+    return 0;
+}
+
 OSHPYT_EXPORT void oshpyt_add(float* A, const float* B, int size) {
     if (A == nullptr || B == nullptr || size <= 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_add<<<cuda_blocks(size), 256>>>(A, B, size);
+    cudaDeviceSynchronize();
+#else
     #pragma omp parallel for if(size > 32768)
     for (int i = 0; i < size; i++) {
         A[i] += B[i];
     }
+#endif
 }
-    
+
 OSHPYT_EXPORT
 void oshpyt_init() {
+#ifdef OSHPYT_USE_CUDA
+    get_cublas();
+    printf("OSHPYT: CUDA + cuBLAS Engine v3.0 Active.\n");
+#else
     printf("OSHPYT: CPU Engine v2.1 Active.\n");
+#endif
 }
 
 OSHPYT_EXPORT
@@ -36,27 +292,40 @@ float* oshpyt_malloc(int total_elements) {
     if (total_elements <= 0) {
         return nullptr;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    float* d_ptr = nullptr;
+    size_t bytes = static_cast<size_t>(total_elements) * sizeof(float);
+    if (cudaMalloc(&d_ptr, bytes) != cudaSuccess) {
+        return nullptr;
+    }
+    cudaMemset(d_ptr, 0, bytes);
+    return d_ptr;
+#else
     return static_cast<float*>(
         calloc(static_cast<size_t>(total_elements), sizeof(float))
     );
+#endif
 }
 
 OSHPYT_EXPORT
 void oshpyt_free(void* ptr) {
     if (ptr != nullptr) {
+#ifdef OSHPYT_USE_CUDA
+        cudaFree(ptr);
+#else
         free(ptr);
+#endif
     }
 }
 
 OSHPYT_EXPORT
 void oshpyt_zero(float* data, int size) {
     if (data != nullptr && size > 0) {
-        memset(
-            data,
-            0,
-            static_cast<size_t>(size) * sizeof(float)
-        );
+#ifdef OSHPYT_USE_CUDA
+        cudaMemset(data, 0, static_cast<size_t>(size) * sizeof(float));
+#else
+        memset(data, 0, static_cast<size_t>(size) * sizeof(float));
+#endif
     }
 }
 
@@ -68,7 +337,12 @@ void oshpyt_set_point(
     float value
 ) {
     if (data != nullptr && index >= 0 && index < size) {
+#ifdef OSHPYT_USE_CUDA
+        k_set_point<<<1, 1>>>(data, size, index, value);
+        cudaDeviceSynchronize();
+#else
         data[index] = value;
+#endif
     }
 }
 
@@ -79,11 +353,11 @@ void oshpyt_upload(
     int size
 ) {
     if (host_ptr != nullptr && engine_ptr != nullptr && size > 0) {
-        memcpy(
-            engine_ptr,
-            host_ptr,
-            static_cast<size_t>(size) * sizeof(float)
-        );
+#ifdef OSHPYT_USE_CUDA
+        cudaMemcpy(engine_ptr, host_ptr, static_cast<size_t>(size) * sizeof(float), cudaMemcpyHostToDevice);
+#else
+        memcpy(engine_ptr, host_ptr, static_cast<size_t>(size) * sizeof(float));
+#endif
     }
 }
 
@@ -94,17 +368,16 @@ void oshpyt_download(
     int size
 ) {
     if (engine_ptr != nullptr && host_ptr != nullptr && size > 0) {
-        memcpy(
-            host_ptr,
-            engine_ptr,
-            static_cast<size_t>(size) * sizeof(float)
-        );
+#ifdef OSHPYT_USE_CUDA
+        cudaMemcpy(host_ptr, engine_ptr, static_cast<size_t>(size) * sizeof(float), cudaMemcpyDeviceToHost);
+#else
+        memcpy(host_ptr, engine_ptr, static_cast<size_t>(size) * sizeof(float));
+#endif
     }
 }
 
 /*
  * C[m, n] = A[m, k] x B[k, n]
- * Uses cache-friendly i-k-j order for contiguous AVX2 vectorization.
  */
 OSHPYT_EXPORT
 void oshpyt_matmul_to(
@@ -115,17 +388,16 @@ void oshpyt_matmul_to(
     int n,
     int k
 ) {
-    if (
-        A == nullptr ||
-        B == nullptr ||
-        C == nullptr ||
-        m <= 0 ||
-        n <= 0 ||
-        k <= 0
-    ) {
+    if (A == nullptr || B == nullptr || C == nullptr || m <= 0 || n <= 0 || k <= 0) {
         return;
     }
 
+#ifdef OSHPYT_USE_CUDA
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    cublasSgemm(get_cublas(), CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha, B, n, A, k, &beta, C, n);
+    cudaDeviceSynchronize();
+#else
     const long long work = static_cast<long long>(m) * n * k;
 
     #pragma omp parallel for if(work > 131072)
@@ -142,6 +414,7 @@ void oshpyt_matmul_to(
             }
         }
     }
+#endif
 }
 
 /*
@@ -156,17 +429,16 @@ void oshpyt_grad_input_to(
     int n,
     int k
 ) {
-    if (
-        grad_output == nullptr ||
-        weights == nullptr ||
-        grad_input == nullptr ||
-        m <= 0 ||
-        n <= 0 ||
-        k <= 0
-    ) {
+    if (grad_output == nullptr || weights == nullptr || grad_input == nullptr || m <= 0 || n <= 0 || k <= 0) {
         return;
     }
 
+#ifdef OSHPYT_USE_CUDA
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    cublasSgemm(get_cublas(), CUBLAS_OP_T, CUBLAS_OP_N, k, m, n, &alpha, weights, n, grad_output, n, &beta, grad_input, k);
+    cudaDeviceSynchronize();
+#else
     const long long work = static_cast<long long>(m) * n * k;
 
     #pragma omp parallel for if(work > 131072)
@@ -185,11 +457,11 @@ void oshpyt_grad_input_to(
             gi_row[input_col] = sum;
         }
     }
+#endif
 }
 
 /*
  * gradWeights[k, n] = input[m, k]^T x gradOutput[m, n]
- * Uses cache-friendly k-m-n order for contiguous AVX2 accumulation.
  */
 OSHPYT_EXPORT
 void oshpyt_weight_grad_to(
@@ -200,17 +472,16 @@ void oshpyt_weight_grad_to(
     int n,
     int k
 ) {
-    if (
-        input == nullptr ||
-        grad_output == nullptr ||
-        grad_weights == nullptr ||
-        m <= 0 ||
-        n <= 0 ||
-        k <= 0
-    ) {
+    if (input == nullptr || grad_output == nullptr || grad_weights == nullptr || m <= 0 || n <= 0 || k <= 0) {
         return;
     }
 
+#ifdef OSHPYT_USE_CUDA
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    cublasSgemm(get_cublas(), CUBLAS_OP_N, CUBLAS_OP_T, n, k, m, &alpha, grad_output, n, input, k, &beta, grad_weights, n);
+    cudaDeviceSynchronize();
+#else
     const long long work = static_cast<long long>(m) * n * k;
 
     #pragma omp parallel for if(work > 131072)
@@ -227,6 +498,7 @@ void oshpyt_weight_grad_to(
             }
         }
     }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -236,32 +508,29 @@ void launch_sgd(
     int size,
     float learning_rate
 ) {
-    if (
-        weights == nullptr ||
-        gradients == nullptr ||
-        size <= 0 ||
-        !isfinite(learning_rate)
-    ) {
+    if (weights == nullptr || gradients == nullptr || size <= 0 || !isfinite(learning_rate)) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_sgd<<<cuda_blocks(size), 256>>>(weights, gradients, size, learning_rate);
+    cudaDeviceSynchronize();
+#else
     #pragma omp parallel for
     for (int index = 0; index < size; index++) {
         weights[index] -= learning_rate * gradients[index];
     }
+#endif
 }
 
-/*
- * Leaky ReLU:
- * output = input              when input > 0
- * output = 0.01 * input       when input <= 0
- */
 OSHPYT_EXPORT
 void oshpyt_relu(float* data, int size) {
     if (data == nullptr || size <= 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_relu<<<cuda_blocks(size), 256>>>(data, size);
+    cudaDeviceSynchronize();
+#else
     constexpr float NEGATIVE_SLOPE = 0.01f;
 
     #pragma omp parallel for if(size > 32768)
@@ -270,15 +539,9 @@ void oshpyt_relu(float* data, int size) {
             data[index] *= NEGATIVE_SLOPE;
         }
     }
+#endif
 }
 
-/*
- * In-place gradient update for Leaky ReLU.
- *
- * activation must contain the forward output AFTER oshpyt_relu().
- * For output > 0: derivative is 1.0
- * For output <= 0: derivative is 0.01
- */
 OSHPYT_EXPORT
 void oshpyt_relu_backward(
     const float* activation,
@@ -288,14 +551,17 @@ void oshpyt_relu_backward(
     if (activation == nullptr || gradient == nullptr || size <= 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_relu_backward<<<cuda_blocks(size), 256>>>(activation, gradient, size);
+    cudaDeviceSynchronize();
+#else
     constexpr float NEGATIVE_SLOPE = 0.01f;
 
     #pragma omp parallel for if(size > 32768)
     for (int index = 0; index < size; index++) {
-        gradient[index] *=
-            activation[index] > 0.0f ? 1.0f : NEGATIVE_SLOPE;
+        gradient[index] *= activation[index] > 0.0f ? 1.0f : NEGATIVE_SLOPE;
     }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -303,11 +569,15 @@ void oshpyt_scale(float* data, int size, float factor) {
     if (data == nullptr || size <= 0 || !isfinite(factor)) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_scale<<<cuda_blocks(size), 256>>>(data, size, factor);
+    cudaDeviceSynchronize();
+#else
     #pragma omp parallel for if(size > 32768)
     for (int index = 0; index < size; index++) {
         data[index] *= factor;
     }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -315,8 +585,11 @@ void oshpyt_copy(const float* src, float* dst, int size) {
     if (src == nullptr || dst == nullptr || size <= 0 || src == dst) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    cudaMemcpy(dst, src, static_cast<size_t>(size) * sizeof(float), cudaMemcpyDeviceToDevice);
+#else
     memcpy(dst, src, static_cast<size_t>(size) * sizeof(float));
+#endif
 }
 
 OSHPYT_EXPORT
@@ -324,13 +597,17 @@ void oshpyt_transpose(const float* src, float* dst, int rows, int cols) {
     if (src == nullptr || dst == nullptr || rows <= 0 || cols <= 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_transpose<<<cuda_blocks(rows * cols), 256>>>(src, dst, rows, cols);
+    cudaDeviceSynchronize();
+#else
     #pragma omp parallel for if(rows * cols > 32768)
     for (int r = 0; r < rows; r++) {
         for (int c = 0; c < cols; c++) {
             dst[c * rows + r] = src[r * cols + c];
         }
     }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -338,13 +615,17 @@ void oshpyt_causal_mask(float* scores, int rows, int cols) {
     if (scores == nullptr || rows <= 0 || cols <= 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_causal_mask<<<cuda_blocks(rows * cols), 256>>>(scores, rows, cols);
+    cudaDeviceSynchronize();
+#else
     #pragma omp parallel for if(rows * cols > 32768)
     for (int r = 0; r < rows; r++) {
         for (int c = r + 1; c < cols; c++) {
             scores[r * cols + c] = -1e9f;
         }
     }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -352,7 +633,10 @@ void oshpyt_row_softmax(float* data, int rows, int cols) {
     if (data == nullptr || rows <= 0 || cols <= 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_row_softmax<<<cuda_blocks(rows), 256>>>(data, rows, cols);
+    cudaDeviceSynchronize();
+#else
     #pragma omp parallel for if(rows * cols > 16384)
     for (int r = 0; r < rows; r++) {
         float* row = data + r * cols;
@@ -381,6 +665,7 @@ void oshpyt_row_softmax(float* data, int rows, int cols) {
             }
         }
     }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -393,7 +678,10 @@ void oshpyt_row_softmax_backward(
     if (probs == nullptr || grad == nullptr || rows <= 0 || cols <= 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_row_softmax_backward<<<cuda_blocks(rows), 256>>>(probs, grad, rows, cols);
+    cudaDeviceSynchronize();
+#else
     #pragma omp parallel for if(rows * cols > 16384)
     for (int r = 0; r < rows; r++) {
         const float* p_row = probs + r * cols;
@@ -408,6 +696,7 @@ void oshpyt_row_softmax_backward(
             g_row[c] = p_row[c] * (g_row[c] - dot);
         }
     }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -415,7 +704,9 @@ void oshpyt_softmax(float* data, int size) {
     if (data == nullptr || size <= 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    oshpyt_row_softmax(data, 1, size);
+#else
     float max_value = data[0];
 
     for (int index = 1; index < size; index++) {
@@ -432,19 +723,17 @@ void oshpyt_softmax(float* data, int size) {
     }
 
     if (!isfinite(sum) || sum <= 0.0f) {
-        const float uniform_probability =
-            1.0f / static_cast<float>(size);
-
+        const float uniform_probability = 1.0f / static_cast<float>(size);
         for (int index = 0; index < size; index++) {
             data[index] = uniform_probability;
         }
-
         return;
     }
 
     for (int index = 0; index < size; index++) {
         data[index] /= sum;
     }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -452,11 +741,15 @@ void oshpyt_sub(float* A, const float* B, int size) {
     if (A == nullptr || B == nullptr || size <= 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_sub<<<cuda_blocks(size), 256>>>(A, B, size);
+    cudaDeviceSynchronize();
+#else
     #pragma omp parallel for if(size > 32768)
     for (int i = 0; i < size; i++) {
         A[i] -= B[i];
     }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -464,11 +757,15 @@ void oshpyt_mul(float* A, const float* B, int size) {
     if (A == nullptr || B == nullptr || size <= 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_mul<<<cuda_blocks(size), 256>>>(A, B, size);
+    cudaDeviceSynchronize();
+#else
     #pragma omp parallel for if(size > 32768)
     for (int i = 0; i < size; i++) {
         A[i] *= B[i];
     }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -476,7 +773,10 @@ void oshpyt_gelu(float* data, int size) {
     if (data == nullptr || size <= 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_gelu<<<cuda_blocks(size), 256>>>(data, size);
+    cudaDeviceSynchronize();
+#else
     constexpr float SQRT_2_OVER_PI = 0.7978845608f;
     constexpr float GELU_COEFF = 0.044715f;
 
@@ -487,6 +787,7 @@ void oshpyt_gelu(float* data, int size) {
         const float u = SQRT_2_OVER_PI * (x + GELU_COEFF * x3);
         data[i] = 0.5f * x * (1.0f + tanhf(u));
     }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -498,7 +799,10 @@ void oshpyt_gelu_backward(
     if (pre_activation == nullptr || gradient == nullptr || size <= 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_gelu_backward<<<cuda_blocks(size), 256>>>(pre_activation, gradient, size);
+    cudaDeviceSynchronize();
+#else
     constexpr float SQRT_2_OVER_PI = 0.7978845608f;
     constexpr float GELU_COEFF = 0.044715f;
 
@@ -513,6 +817,7 @@ void oshpyt_gelu_backward(
         const float deriv = 0.5f * (1.0f + t) + 0.5f * x * sech2 * du_dx;
         gradient[i] *= deriv;
     }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -528,7 +833,10 @@ void oshpyt_rmsnorm_forward(
     if (!x || !gamma || !out || !inv_rms || rows <= 0 || cols <= 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_rmsnorm_forward<<<cuda_blocks(rows), 256>>>(x, gamma, out, inv_rms, rows, cols, eps);
+    cudaDeviceSynchronize();
+#else
     for (int r = 0; r < rows; r++) {
         const float* x_row = x + r * cols;
         float* o_row = out + r * cols;
@@ -545,6 +853,7 @@ void oshpyt_rmsnorm_forward(
             o_row[c] = x_row[c] * inv * gamma[c];
         }
     }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -561,7 +870,10 @@ void oshpyt_rmsnorm_backward(
     if (!x || !gamma || !inv_rms || !dy || !dx || !dgamma || rows <= 0 || cols <= 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_rmsnorm_backward<<<cuda_blocks(rows), 256>>>(x, gamma, inv_rms, dy, dx, dgamma, rows, cols);
+    cudaDeviceSynchronize();
+#else
     for (int r = 0; r < rows; r++) {
         const float* x_row = x + r * cols;
         const float* dy_row = dy + r * cols;
@@ -582,6 +894,85 @@ void oshpyt_rmsnorm_backward(
             dx_row[c] = inv * (u - x_hat * mean_dot);
         }
     }
+#endif
+}
+
+/*
+ * In-place Rotary Position Embedding (RoPE) forward pass on [rows, head_dim].
+ */
+OSHPYT_EXPORT
+void oshpyt_rope_forward(
+    float* data,
+    int rows,
+    int head_dim,
+    int pos_offset,
+    float theta_base
+) {
+    if (!data || rows <= 0 || head_dim < 2) {
+        return;
+    }
+    const float base = theta_base > 1.0f ? theta_base : 10000.0f;
+#ifdef OSHPYT_USE_CUDA
+    int total_pairs = rows * (head_dim / 2);
+    k_rope<<<cuda_blocks(total_pairs), 256>>>(data, rows, head_dim, pos_offset, base, 1.0f);
+    cudaDeviceSynchronize();
+#else
+    const int pairs = head_dim / 2;
+    #pragma omp parallel for if(rows * head_dim > 8192)
+    for (int r = 0; r < rows; r++) {
+        float* row = data + r * head_dim;
+        const float pos = static_cast<float>(pos_offset + r);
+        for (int j = 0; j < pairs; j++) {
+            const float freq = powf(base, -2.0f * static_cast<float>(j) / static_cast<float>(head_dim));
+            const float angle = pos * freq;
+            const float c = cosf(angle);
+            const float s = sinf(angle);
+            const float x0 = row[2 * j];
+            const float x1 = row[2 * j + 1];
+            row[2 * j] = x0 * c - x1 * s;
+            row[2 * j + 1] = x0 * s + x1 * c;
+        }
+    }
+#endif
+}
+
+/*
+ * In-place RoPE backward pass: inverse orthogonal rotation R(-theta).
+ */
+OSHPYT_EXPORT
+void oshpyt_rope_backward(
+    float* grad,
+    int rows,
+    int head_dim,
+    int pos_offset,
+    float theta_base
+) {
+    if (!grad || rows <= 0 || head_dim < 2) {
+        return;
+    }
+    const float base = theta_base > 1.0f ? theta_base : 10000.0f;
+#ifdef OSHPYT_USE_CUDA
+    int total_pairs = rows * (head_dim / 2);
+    k_rope<<<cuda_blocks(total_pairs), 256>>>(grad, rows, head_dim, pos_offset, base, -1.0f);
+    cudaDeviceSynchronize();
+#else
+    const int pairs = head_dim / 2;
+    #pragma omp parallel for if(rows * head_dim > 8192)
+    for (int r = 0; r < rows; r++) {
+        float* row = grad + r * head_dim;
+        const float pos = static_cast<float>(pos_offset + r);
+        for (int j = 0; j < pairs; j++) {
+            const float freq = powf(base, -2.0f * static_cast<float>(j) / static_cast<float>(head_dim));
+            const float angle = pos * freq;
+            const float c = cosf(angle);
+            const float s = sinf(angle);
+            const float g0 = row[2 * j];
+            const float g1 = row[2 * j + 1];
+            row[2 * j] = g0 * c + g1 * s;
+            row[2 * j + 1] = -g0 * s + g1 * c;
+        }
+    }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -596,7 +987,10 @@ void oshpyt_slice_cols(
     if (!src || !dst || rows <= 0 || src_cols <= 0 || dst_cols <= 0 || col_offset < 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_slice_cols<<<cuda_blocks(rows * dst_cols), 256>>>(src, dst, rows, src_cols, col_offset, dst_cols);
+    cudaDeviceSynchronize();
+#else
     for (int r = 0; r < rows; r++) {
         memcpy(
             dst + r * dst_cols,
@@ -604,6 +998,7 @@ void oshpyt_slice_cols(
             static_cast<size_t>(dst_cols) * sizeof(float)
         );
     }
+#endif
 }
 
 OSHPYT_EXPORT
@@ -618,7 +1013,10 @@ void oshpyt_paste_cols(
     if (!src || !dst || rows <= 0 || src_cols <= 0 || dst_cols <= 0 || col_offset < 0) {
         return;
     }
-
+#ifdef OSHPYT_USE_CUDA
+    k_paste_cols<<<cuda_blocks(rows * src_cols), 256>>>(src, dst, rows, src_cols, dst_cols, col_offset);
+    cudaDeviceSynchronize();
+#else
     for (int r = 0; r < rows; r++) {
         memcpy(
             dst + r * dst_cols + col_offset,
@@ -626,6 +1024,47 @@ void oshpyt_paste_cols(
             static_cast<size_t>(src_cols) * sizeof(float)
         );
     }
+#endif
+}
+
+OSHPYT_EXPORT
+void oshpyt_slice_rows(
+    const float* __restrict src,
+    float* __restrict dst,
+    int src_row_offset,
+    int rows_to_copy,
+    int cols
+) {
+    if (!src || !dst || src_row_offset < 0 || rows_to_copy <= 0 || cols <= 0) {
+        return;
+    }
+    const size_t offset = static_cast<size_t>(src_row_offset) * static_cast<size_t>(cols);
+    const size_t bytes = static_cast<size_t>(rows_to_copy) * static_cast<size_t>(cols) * sizeof(float);
+#ifdef OSHPYT_USE_CUDA
+    cudaMemcpy(dst, src + offset, bytes, cudaMemcpyDeviceToDevice);
+#else
+    memcpy(dst, src + offset, bytes);
+#endif
+}
+
+OSHPYT_EXPORT
+void oshpyt_paste_rows(
+    const float* __restrict src,
+    float* __restrict dst,
+    int dst_row_offset,
+    int rows_to_copy,
+    int cols
+) {
+    if (!src || !dst || dst_row_offset < 0 || rows_to_copy <= 0 || cols <= 0) {
+        return;
+    }
+    const size_t offset = static_cast<size_t>(dst_row_offset) * static_cast<size_t>(cols);
+    const size_t bytes = static_cast<size_t>(rows_to_copy) * static_cast<size_t>(cols) * sizeof(float);
+#ifdef OSHPYT_USE_CUDA
+    cudaMemcpy(dst + offset, src, bytes, cudaMemcpyDeviceToDevice);
+#else
+    memcpy(dst + offset, src, bytes);
+#endif
 }
 
 OSHPYT_EXPORT
@@ -634,12 +1073,18 @@ float oshpyt_sum_sq(const float* data, int size) {
         return 0.0f;
     }
 
+#ifdef OSHPYT_USE_CUDA
+    float norm_val = 0.0f;
+    cublasSnrm2(get_cublas(), size, data, 1, &norm_val);
+    return norm_val * norm_val;
+#else
     double sum = 0.0;
     for (int i = 0; i < size; i++) {
         const double v = static_cast<double>(data[i]);
         sum += v * v;
     }
     return static_cast<float>(sum);
+#endif
 }
 
 OSHPYT_EXPORT
@@ -662,6 +1107,12 @@ void oshpyt_adamw_step(
         return;
     }
 
+#ifdef OSHPYT_USE_CUDA
+    k_adamw_step<<<cuda_blocks(size), 256>>>(
+        param, grad, m, v, size, lr, beta1, beta2, eps, weight_decay, grad_scale, inv_bc1, inv_bc2
+    );
+    cudaDeviceSynchronize();
+#else
     const float one_minus_b1 = 1.0f - beta1;
     const float one_minus_b2 = 1.0f - beta2;
 
@@ -678,6 +1129,7 @@ void oshpyt_adamw_step(
         const float decay = weight_decay > 0.0f ? weight_decay * param[i] : 0.0f;
         param[i] -= lr * (m_hat / (sqrtf(v_hat) + eps) + decay);
     }
+#endif
 }
 
 }

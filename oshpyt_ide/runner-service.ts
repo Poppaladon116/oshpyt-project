@@ -15,6 +15,7 @@ import {
   TransformerLM,
   generateTextWithModel,
   type FFNActivation,
+  type TransformerConfig,
 } from "../rnn_dev/transformer_lm";
 import {
   buildStandaloneAppHtml,
@@ -392,7 +393,7 @@ export class IdeModelManager {
     }
 
     if (mode === "image") {
-      const { absPath, webPath } = this.resolveSafeGeneratedSubpath(`image_${stamp}.png`);
+      const { absPath } = this.resolveSafeGeneratedSubpath(`image_${stamp}.png`);
       const res = await this.aiBridge.generateImage(
         prompt,
         absPath,
@@ -400,7 +401,10 @@ export class IdeModelManager {
         "1K",
         provider
       );
-      return { mode, ...res, webPath };
+      const genRoot = path.resolve(this.rootDir, "generated");
+      const rel = path.relative(genRoot, path.resolve(res.path)).split(path.sep).join("/");
+      const actualWebPath = `/generated/${rel}`;
+      return { mode, ...res, webPath: actualWebPath };
     }
 
     if (mode === "video") {
@@ -539,6 +543,8 @@ export class IdeModelManager {
   async train(
     options: {
       corpusPath?: string;
+      sftMasking?: boolean;
+      continueFromCheckpoint?: boolean;
       vocabSize?: number;
       contextLength?: number;
       embeddingWidth?: number;
@@ -554,7 +560,7 @@ export class IdeModelManager {
     },
     callbacks?: {
       onStart?: (info: {
-        config: Record<string, unknown>;
+        config: TransformerConfig;
         merges: number;
         trainSequences: number;
         valSequences: number;
@@ -581,10 +587,15 @@ export class IdeModelManager {
       }
       this.tokenizer = null;
 
+      const sftMasking = Boolean(options.sftMasking);
+      const initFromModelDir = options.continueFromCheckpoint ? this.modelDir : undefined;
+
       const result = await runTransformerTraining(
         {
           corpusPath,
           modelDir: this.modelDir,
+          initFromModelDir,
+          sftMasking,
           maxVocabSize: options.vocabSize ?? 2048,
           contextLength: options.contextLength ?? 128,
           embeddingWidth: options.embeddingWidth ?? 128,
@@ -594,8 +605,8 @@ export class IdeModelManager {
           activation: options.activation ?? "gelu",
           dropout: options.dropout ?? 0.12,
           cosineLr: options.cosineLr ?? true,
-          epochs: options.epochs ?? 12,
-          learningRate: options.learningRate ?? 0.0025,
+          epochs: options.epochs ?? (sftMasking ? 6 : 12),
+          learningRate: options.learningRate ?? (initFromModelDir || sftMasking ? 0.0005 : 0.0025),
           validationSplit: options.validationSplit ?? 0.15,
           yieldBetweenEpochs: true,
         },

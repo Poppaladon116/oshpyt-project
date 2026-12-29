@@ -11,11 +11,16 @@
     "test:oshpyt": "vitest run oshpyt_language/runtime/tests",
     "build": "tsc -p rnn_dev/tsconfig.json",
     "train": "tsx rnn_dev/train_transformer.ts",
+    "train:sft": "tsx rnn_dev/train_transformer.ts --stage sft",
+    "train:2stage": "tsx rnn_dev/train_transformer.ts --stage 2stage",
+    "distill": "tsx rnn_dev/distill_dataset.ts",
     "sample": "tsx rnn_dev/sample_transformer.ts",
     "serve": "tsx rnn_dev/server_transformer.ts",
     "ide": "tsx oshpyt_ide/server.ts",
     "start": "node node_modules/tsx/dist/cli.mjs oshpyt_ide/server.ts",
     "build:native:linux": "g++ -O3 -fopenmp -mavx2 -shared -fPIC tensor_engine.cpp -o liboshpyt_engine_avx2.so",
+    "build:native:cuda": "nvcc -O3 -x cu -Xcompiler -fPIC -shared -DOSHPYT_USE_CUDA tensor_engine.cpp -lcublas -o liboshpyt_engine_cuda.so",
+    "bench": "tsx rnn_dev/benchmark_training.ts",
     "test:ide": "vitest run oshpyt_ide"
   },
   "dependencies": {

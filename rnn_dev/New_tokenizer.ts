@@ -319,6 +319,24 @@ function encodeBPEWord(tokenizer: Tokenizer, word: string): number[] {
   return symbols.map((sym) => tokenizer.tokenToIndex.get(sym) ?? tokenizer.unkId);
 }
 
+export function encodeLineWords(
+  tokenizer: Tokenizer,
+  lineText: string
+): number[] {
+  const words = splitWords(lineText);
+  const ids: number[] = [];
+  if (tokenizer.mode === "bpe") {
+    for (const word of words) {
+      ids.push(...encodeBPEWord(tokenizer, word));
+    }
+  } else {
+    for (const word of words) {
+      ids.push(tokenizer.tokenToIndex.get(word) ?? tokenizer.unkId);
+    }
+  }
+  return ids;
+}
+
 export function encodeText(
   tokenizer: Tokenizer,
   text: string,
@@ -328,16 +346,7 @@ export function encodeText(
   const ids: number[] = [tokenizer.bosId];
 
   for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
-    const words = splitWords(rawLines[lineIdx]);
-    if (tokenizer.mode === "bpe") {
-      for (const word of words) {
-        ids.push(...encodeBPEWord(tokenizer, word));
-      }
-    } else {
-      for (const word of words) {
-        ids.push(tokenizer.tokenToIndex.get(word) ?? tokenizer.unkId);
-      }
-    }
+    ids.push(...encodeLineWords(tokenizer, rawLines[lineIdx]));
 
     if (lineIdx < rawLines.length - 1 && tokenizer.nlId >= 0) {
       ids.push(tokenizer.nlId);

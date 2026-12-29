@@ -4,10 +4,10 @@ import { fileURLToPath } from "node:url";
 
 const nativeNames =
   process.platform === "win32"
-    ? ["oshpyt_engine_avx2.dll", "oshpyt_engine.dll"]
+    ? ["oshpyt_engine_cuda.dll", "oshpyt_engine_v3_avx2.dll", "oshpyt_engine_avx2.dll", "oshpyt_engine.dll"]
     : process.platform === "darwin"
-      ? ["liboshpyt_engine_avx2.dylib", "liboshpyt_engine.dylib"]
-      : ["liboshpyt_engine_avx2.so", "liboshpyt_engine.so"];
+      ? ["liboshpyt_engine_cuda.dylib", "liboshpyt_engine_avx2.dylib", "liboshpyt_engine.dylib"]
+      : ["liboshpyt_engine_cuda.so", "liboshpyt_engine_avx2.so", "liboshpyt_engine.so"];
 
 const candidateLibraryPaths = nativeNames.flatMap((name) => [
   fileURLToPath(new URL(`../${name}`, import.meta.url)),
@@ -128,6 +128,26 @@ const oshpyt_slice_cols = lib.func(
 
 const oshpyt_paste_cols = lib.func(
   "void oshpyt_paste_cols(float *src, float *dst, int rows, int src_cols, int dst_cols, int col_offset)"
+);
+
+const oshpyt_slice_rows = lib.func(
+  "void oshpyt_slice_rows(float *src, float *dst, int src_row_offset, int rows_to_copy, int cols)"
+);
+
+const oshpyt_paste_rows = lib.func(
+  "void oshpyt_paste_rows(float *src, float *dst, int dst_row_offset, int rows_to_copy, int cols)"
+);
+
+const oshpyt_rope_forward = lib.func(
+  "void oshpyt_rope_forward(float *data, int rows, int head_dim, int pos_offset, float theta_base)"
+);
+
+const oshpyt_rope_backward = lib.func(
+  "void oshpyt_rope_backward(float *grad, int rows, int head_dim, int pos_offset, float theta_base)"
+);
+
+const oshpyt_is_cuda = lib.func(
+  "int oshpyt_is_cuda()"
 );
 
 const oshpyt_sum_sq = lib.func(
@@ -546,6 +566,44 @@ export class Tensor {
       );
     }
     oshpyt_paste_cols(source.ptr, this.ptr, this.rows, source.cols, this.cols, colOffset);
+  }
+
+  sliceRowsTo(target: Tensor, rowOffset: number): void {
+    this.assertAlive();
+    target.assertAlive();
+    if (this.cols !== target.cols || rowOffset < 0 || rowOffset + target.rows > this.rows) {
+      throw new Error(
+        `sliceRowsTo mismatch: ${this.rows}x${this.cols} offset=${rowOffset} -> ${target.rows}x${target.cols}.`
+      );
+    }
+    oshpyt_slice_rows(this.ptr, target.ptr, rowOffset, target.rows, this.cols);
+  }
+
+  pasteRowsFrom(source: Tensor, rowOffset: number): void {
+    this.assertAlive();
+    source.assertAlive();
+    if (this.cols !== source.cols || rowOffset < 0 || rowOffset + source.rows > this.rows) {
+      throw new Error(
+        `pasteRowsFrom mismatch: ${source.rows}x${source.cols} -> ${this.rows}x${this.cols} offset=${rowOffset}.`
+      );
+    }
+    oshpyt_paste_rows(source.ptr, this.ptr, rowOffset, source.rows, this.cols);
+  }
+
+  ropeForwardInPlace(posOffset = 0, thetaBase = 10000.0): void {
+    this.assertAlive();
+    if (this.cols < 2) return;
+    oshpyt_rope_forward(this.ptr, this.rows, this.cols, posOffset, thetaBase);
+  }
+
+  ropeBackwardInPlace(posOffset = 0, thetaBase = 10000.0): void {
+    this.assertAlive();
+    if (this.cols < 2) return;
+    oshpyt_rope_backward(this.ptr, this.rows, this.cols, posOffset, thetaBase);
+  }
+
+  static isCudaActive(): boolean {
+    return oshpyt_is_cuda() === 1;
   }
 
   sumSq(): number {

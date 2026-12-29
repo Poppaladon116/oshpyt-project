@@ -303,6 +303,9 @@ export function createIdeApp(
     const body = req.body ?? {};
     const trainOpts = {
       corpusPath: typeof body.corpusPath === "string" ? body.corpusPath : undefined,
+      sftMasking: body.sftMasking !== undefined ? Boolean(body.sftMasking) : undefined,
+      continueFromCheckpoint:
+        body.continueFromCheckpoint !== undefined ? Boolean(body.continueFromCheckpoint) : undefined,
       vocabSize: body.vocabSize !== undefined ? Number(body.vocabSize) : undefined,
       contextLength: body.contextLength !== undefined ? Number(body.contextLength) : undefined,
       embeddingWidth: body.embeddingWidth !== undefined ? Number(body.embeddingWidth) : undefined,

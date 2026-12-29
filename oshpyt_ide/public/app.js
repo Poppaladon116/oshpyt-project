@@ -69,6 +69,8 @@ const el = {
   trainCosineLr: document.getElementById("train-cosinelr"),
   trainEpochs: document.getElementById("train-epochs"),
   trainLr: document.getElementById("train-lr"),
+  trainSftMask: document.getElementById("train-sftmask"),
+  trainInitExisting: document.getElementById("train-initexisting"),
   trainLog: document.getElementById("train-log"),
   lossChart: document.getElementById("loss-chart"),
   refModal: document.getElementById("ref-modal"),
@@ -867,6 +869,8 @@ async function startTraining() {
 
   const payloadBody = {
     corpusPath: el.trainCorpus.value,
+    sftMasking: el.trainSftMask ? Boolean(el.trainSftMask.checked) : false,
+    continueFromCheckpoint: el.trainInitExisting ? Boolean(el.trainInitExisting.checked) : false,
     vocabSize: Number(el.trainVocab.value),
     contextLength: Number(el.trainCtx.value),
     embeddingWidth,

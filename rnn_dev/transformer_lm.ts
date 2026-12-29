@@ -16,6 +16,15 @@ export interface TransformerConfig {
   feedForwardWidth: number;
   dropout: number;
   activation?: FFNActivation;
+  rope?: boolean;
+  ropeTheta?: number;
+  tieEmbeddings?: boolean;
+}
+
+export interface TransformerKVCache {
+  maxSeqLen: number;
+  seqLen: number;
+  layers: Array<{ k: Tensor; v: Tensor }>;
 }
 
 export interface LayerGradients {
@@ -176,12 +185,28 @@ function crossEntropyFromLogits(
   targetData: Float32Array,
   seqLen: number,
   vocab: number,
-  computeGrad: boolean
+  computeGrad: boolean,
+  lossMaskData?: Float32Array
 ): { loss: number; gradLogits?: Float32Array } {
   let loss = 0;
+  let activeWeight = 0;
+  for (let t = 0; t < seqLen; t++) {
+    const w = lossMaskData ? (lossMaskData[t] > 0 ? lossMaskData[t] : 0) : 1;
+    activeWeight += w;
+  }
+
   const gradLogits = computeGrad ? new Float32Array(seqLen * vocab) : undefined;
+  if (activeWeight <= 0) {
+    return { loss: 0, gradLogits };
+  }
 
   for (let t = 0; t < seqLen; t++) {
+    const tokenWeight = lossMaskData ? (lossMaskData[t] > 0 ? lossMaskData[t] : 0) : 1;
+    if (tokenWeight <= 0) {
+      continue;
+    }
+
+    const normWeight = tokenWeight / activeWeight;
     const rowStart = t * vocab;
     const targetId = Math.floor(targetData[t]);
     const safeTarget = Math.max(0, Math.min(targetId, vocab - 1));
@@ -202,17 +227,17 @@ function crossEntropyFromLogits(
     }
 
     const probTarget = exps[safeTarget] / sumExp;
-    loss -= Math.log(Math.max(probTarget, 1e-9));
+    loss -= Math.log(Math.max(probTarget, 1e-9)) * normWeight;
 
     if (gradLogits) {
       for (let v = 0; v < vocab; v++) {
         const prob = exps[v] / sumExp;
-        gradLogits[rowStart + v] = (prob - (v === safeTarget ? 1 : 0)) / seqLen;
+        gradLogits[rowStart + v] = (prob - (v === safeTarget ? 1 : 0)) * normWeight;
       }
     }
   }
 
-  return { loss: loss / Math.max(1, seqLen), gradLogits };
+  return { loss, gradLogits };
 }
 
 export function lossToPerplexity(loss: number): number {
@@ -239,28 +264,34 @@ export class TransformerLM {
       );
     }
 
-    this.config = config;
+    this.config = {
+      ...config,
+      activation: config.activation ?? "gelu",
+      rope: config.rope ?? true,
+      ropeTheta: config.ropeTheta ?? 10000,
+      tieEmbeddings: config.tieEmbeddings ?? true,
+    };
     this.device = device;
 
     this.tokenEmbedding = Tensor.allocate(
-      config.vocabSize,
-      config.embeddingWidth
+      this.config.vocabSize,
+      this.config.embeddingWidth
     );
 
     this.positionEmbedding = Tensor.allocate(
-      config.contextLength,
-      config.embeddingWidth
+      this.config.rope ? 1 : this.config.contextLength,
+      this.config.rope ? 1 : this.config.embeddingWidth
     );
 
     this.layers = [];
-    for (let i = 0; i < config.layerCount; i++) {
-      this.layers.push(new TransformerLayer(config, device));
+    for (let i = 0; i < this.config.layerCount; i++) {
+      this.layers.push(new TransformerLayer(this.config, device));
     }
 
-    this.finalNormGamma = Tensor.allocate(1, config.embeddingWidth);
+    this.finalNormGamma = Tensor.allocate(1, this.config.embeddingWidth);
     this.outputWeight = Tensor.allocate(
-      config.embeddingWidth,
-      config.vocabSize
+      this.config.tieEmbeddings ? 1 : this.config.embeddingWidth,
+      this.config.tieEmbeddings ? 1 : this.config.vocabSize
     );
 
     this.initializeWeights();
@@ -271,14 +302,34 @@ export class TransformerLM {
     const projScale = 0.02 / Math.sqrt(2 * Math.max(1, this.config.layerCount));
 
     randomizeTensor(this.tokenEmbedding, embScale);
-    randomizeTensor(this.positionEmbedding, embScale);
+    if (!this.config.rope) {
+      randomizeTensor(this.positionEmbedding, embScale);
+    }
 
     for (const layer of this.layers) {
       layer.initializeWeights(embScale, projScale);
     }
 
     fillOnes(this.finalNormGamma);
-    randomizeTensor(this.outputWeight, embScale);
+    if (!this.config.tieEmbeddings) {
+      randomizeTensor(this.outputWeight, embScale);
+    }
+  }
+
+  private projectHiddenToLogits(hidden: Tensor): Tensor {
+    const rows = hidden.rows;
+    const vocab = this.config.vocabSize;
+    const width = this.config.embeddingWidth;
+    const logits = Tensor.allocate(rows, vocab);
+    if (this.config.tieEmbeddings) {
+      const tokT = Tensor.allocate(width, vocab);
+      this.tokenEmbedding.transposeTo(tokT);
+      hidden.matmulTo(tokT, logits);
+      tokT.destroy();
+    } else {
+      hidden.matmulTo(this.outputWeight, logits);
+    }
+    return logits;
   }
 
   forward(
@@ -298,7 +349,7 @@ export class TransformerLM {
     const vocab = this.config.vocabSize;
     const width = this.config.embeddingWidth;
 
-    if (seqLen > this.config.contextLength) {
+    if (!this.config.rope && seqLen > this.config.contextLength) {
       throw new Error(
         `Input sequence length ${seqLen} exceeds contextLength ${this.config.contextLength}.`
       );
@@ -306,7 +357,7 @@ export class TransformerLM {
 
     const inputData = inputIds.download();
     const tokenEmbData = this.tokenEmbedding.download();
-    const posEmbData = this.positionEmbedding.download();
+    const posEmbData = this.config.rope ? null : this.positionEmbedding.download();
     const combinedData = new Float32Array(seqLen * width);
 
     for (let t = 0; t < seqLen; t++) {
@@ -315,9 +366,15 @@ export class TransformerLM {
       const tokenRowStart = safeTokenId * width;
       const posRowStart = t * width;
 
-      for (let d = 0; d < width; d++) {
-        combinedData[posRowStart + d] =
-          tokenEmbData[tokenRowStart + d] + posEmbData[posRowStart + d];
+      if (posEmbData) {
+        for (let d = 0; d < width; d++) {
+          combinedData[posRowStart + d] =
+            tokenEmbData[tokenRowStart + d] + posEmbData[posRowStart + d];
+        }
+      } else {
+        for (let d = 0; d < width; d++) {
+          combinedData[posRowStart + d] = tokenEmbData[tokenRowStart + d];
+        }
       }
     }
 
@@ -341,8 +398,7 @@ export class TransformerLM {
 
     let logits: Tensor | undefined;
     if (returnLogits) {
-      logits = Tensor.allocate(seqLen, vocab);
-      finalHidden.matmulTo(this.outputWeight, logits);
+      logits = this.projectHiddenToLogits(finalHidden);
     }
 
     if (cacheActivations) {
@@ -365,7 +421,8 @@ export class TransformerLM {
 
   computeLossAndGradients(
     inputIds: Tensor,
-    targetIds: Tensor
+    targetIds: Tensor,
+    lossMask?: Tensor
   ): {
     loss: number;
     grads: TransformerGradients;
@@ -381,13 +438,15 @@ export class TransformerLM {
 
     const logitsData = logits.download();
     const targetData = targetIds.download();
+    const lossMaskData = lossMask ? lossMask.download() : undefined;
 
     const { loss, gradLogits } = crossEntropyFromLogits(
       logitsData,
       targetData,
       seqLen,
       vocab,
-      true
+      true,
+      lossMaskData
     );
 
     const gradLogitsTensor = Tensor.fromArray(gradLogits!, seqLen, vocab);
@@ -400,7 +459,7 @@ export class TransformerLM {
     return { loss, grads };
   }
 
-  computeEvalLoss(inputIds: Tensor, targetIds: Tensor): number {
+  computeEvalLoss(inputIds: Tensor, targetIds: Tensor, lossMask?: Tensor): number {
     const seqLen = inputIds.rows;
     const vocab = this.config.vocabSize;
 
@@ -415,7 +474,8 @@ export class TransformerLM {
       targetIds.download(),
       seqLen,
       vocab,
-      false
+      false,
+      lossMask ? lossMask.download() : undefined
     );
 
     hidden.destroy();
@@ -448,14 +508,156 @@ export class TransformerLM {
     cache.finalHidden.destroy();
   }
 
+  createKVCache(maxSeqLen = this.config.contextLength): TransformerKVCache {
+    const safeMax = Math.max(1, maxSeqLen);
+    return {
+      maxSeqLen: safeMax,
+      seqLen: 0,
+      layers: this.layers.map(() => ({
+        k: Tensor.allocate(safeMax, this.config.embeddingWidth),
+        v: Tensor.allocate(safeMax, this.config.embeddingWidth),
+      })),
+    };
+  }
+
+  destroyKVCache(cache: TransformerKVCache): void {
+    for (const lc of cache.layers) {
+      lc.k.destroy();
+      lc.v.destroy();
+    }
+    cache.layers = [];
+    cache.seqLen = 0;
+  }
+
+  /**
+   * Prefills KV cache for an initial token sequence. Returns logits for all rows
+   * or only the last token (`[1, vocab]`) when `lastTokenOnly` is true.
+   */
+  prefillWithCache(
+    inputIds: Tensor,
+    cache: TransformerKVCache,
+    lastTokenOnly = false
+  ): Tensor {
+    const seqLen = inputIds.rows;
+    const vocab = this.config.vocabSize;
+    const width = this.config.embeddingWidth;
+
+    if (seqLen > cache.maxSeqLen) {
+      throw new Error(`Prefill length ${seqLen} exceeds KV cache capacity ${cache.maxSeqLen}.`);
+    }
+    if (!this.config.rope && seqLen > this.config.contextLength) {
+      throw new Error(`Prefill length ${seqLen} exceeds contextLength ${this.config.contextLength}.`);
+    }
+
+    const inputData = inputIds.download();
+    const tokenEmbData = this.tokenEmbedding.download();
+    const posEmbData = this.config.rope ? null : this.positionEmbedding.download();
+    const combinedData = new Float32Array(seqLen * width);
+
+    for (let t = 0; t < seqLen; t++) {
+      const safeTokenId = Math.max(0, Math.min(Math.floor(inputData[t]), vocab - 1));
+      const tokenRowStart = safeTokenId * width;
+      const posRowStart = t * width;
+      if (posEmbData) {
+        for (let d = 0; d < width; d++) {
+          combinedData[posRowStart + d] = tokenEmbData[tokenRowStart + d] + posEmbData[posRowStart + d];
+        }
+      } else {
+        for (let d = 0; d < width; d++) {
+          combinedData[posRowStart + d] = tokenEmbData[tokenRowStart + d];
+        }
+      }
+    }
+
+    let hidden = Tensor.fromArray(combinedData, seqLen, width);
+    for (let i = 0; i < this.layers.length; i++) {
+      const next = this.layers[i].forwardPrefillIntoKVCache(hidden, cache.layers[i]);
+      hidden.destroy();
+      hidden = next;
+    }
+    cache.seqLen = seqLen;
+
+    const { output: finalHidden, rms: finalRms } = rmsNormForward(hidden, this.finalNormGamma);
+    hidden.destroy();
+    finalRms.destroy();
+
+    if (lastTokenOnly) {
+      const lastHidden = Tensor.allocate(1, width);
+      finalHidden.sliceRowsTo(lastHidden, seqLen - 1);
+      finalHidden.destroy();
+      const logits = this.projectHiddenToLogits(lastHidden);
+      lastHidden.destroy();
+      return logits;
+    }
+
+    const logits = this.projectHiddenToLogits(finalHidden);
+    finalHidden.destroy();
+    return logits;
+  }
+
+  /**
+   * Decodes a single next token using the populated KV cache (`O(T)` per step).
+   */
+  stepWithCache(tokenId: number, cache: TransformerKVCache): Tensor {
+    const pos = cache.seqLen;
+    if (pos >= cache.maxSeqLen) {
+      throw new Error(`KV cache full (${pos}/${cache.maxSeqLen}).`);
+    }
+    if (!this.config.rope && pos >= this.config.contextLength) {
+      throw new Error(`Position ${pos} exceeds contextLength ${this.config.contextLength}.`);
+    }
+
+    const vocab = this.config.vocabSize;
+    const width = this.config.embeddingWidth;
+    const safeTokenId = Math.max(0, Math.min(Math.floor(tokenId), vocab - 1));
+    const singleData = new Float32Array(width);
+    const tokenEmbRow = this.tokenEmbedding.download().subarray(
+      safeTokenId * width,
+      (safeTokenId + 1) * width
+    );
+    if (this.config.rope) {
+      singleData.set(tokenEmbRow);
+    } else {
+      const posEmbRow = this.positionEmbedding.download().subarray(
+        pos * width,
+        (pos + 1) * width
+      );
+      for (let d = 0; d < width; d++) {
+        singleData[d] = tokenEmbRow[d] + posEmbRow[d];
+      }
+    }
+
+    let hidden = Tensor.fromArray(singleData, 1, width);
+    for (let i = 0; i < this.layers.length; i++) {
+      const next = this.layers[i].forwardStepWithKVCache(hidden, pos, cache.layers[i]);
+      hidden.destroy();
+      hidden = next;
+    }
+    cache.seqLen = pos + 1;
+
+    const { output: finalHidden, rms: finalRms } = rmsNormForward(hidden, this.finalNormGamma);
+    hidden.destroy();
+    finalRms.destroy();
+
+    const logits = this.projectHiddenToLogits(finalHidden);
+    finalHidden.destroy();
+    return logits;
+  }
+
   zeroGradients(): TransformerGradients {
     const width = this.config.embeddingWidth;
     return {
       tokenEmbedding: Tensor.allocate(this.config.vocabSize, width),
-      positionEmbedding: Tensor.allocate(this.config.contextLength, width),
+      positionEmbedding: Tensor.allocate(
+        this.config.rope ? 1 : this.config.contextLength,
+        this.config.rope ? 1 : width
+      ),
       layers: this.layers.map((layer) => layer.zeroGradients()),
       finalNormGamma: Tensor.allocate(1, width),
-      outputWeight: Tensor.allocate(width, this.config.vocabSize),
+      outputWeight: Tensor.allocate(
+        this.config.tieEmbeddings ? 1 : width,
+        this.config.tieEmbeddings ? 1 : this.config.vocabSize
+      ),
     };
   }
 
@@ -470,11 +672,18 @@ export class TransformerLM {
 
     const grads = this.zeroGradients();
 
-    // Output projection: logits = finalHidden * outputWeight
-    grads.outputWeight.backwardTo(cache.finalHidden, gradLogits);
-
+    // Output projection backward
     const gradFinalHidden = Tensor.allocate(seqLen, width);
-    gradFinalHidden.gradInputTo(this.outputWeight, gradLogits);
+    if (this.config.tieEmbeddings) {
+      // logits = finalHidden * tokenEmbedding^T
+      // => d(tokenEmbedding) += gradLogits^T * finalHidden
+      // => d(finalHidden) = gradLogits * tokenEmbedding
+      grads.tokenEmbedding.backwardTo(gradLogits, cache.finalHidden);
+      gradLogits.matmulTo(this.tokenEmbedding, gradFinalHidden);
+    } else {
+      grads.outputWeight.backwardTo(cache.finalHidden, gradLogits);
+      gradFinalHidden.gradInputTo(this.outputWeight, gradLogits);
+    }
 
     // Final RMSNorm backward
     let gradHidden = rmsNormBackward(
@@ -501,7 +710,7 @@ export class TransformerLM {
     const gradHiddenData = gradHidden.download();
     const inputData = inputIds.download();
     const tokenGradData = grads.tokenEmbedding.download();
-    const posGradData = grads.positionEmbedding.download();
+    const posGradData = this.config.rope ? null : grads.positionEmbedding.download();
 
     for (let t = 0; t < seqLen; t++) {
       const tokenId = Math.floor(inputData[t]);
@@ -509,15 +718,23 @@ export class TransformerLM {
       const rowStart = t * width;
       const tokenRowStart = safeTokenId * width;
 
-      for (let d = 0; d < width; d++) {
-        const g = gradHiddenData[rowStart + d];
-        tokenGradData[tokenRowStart + d] += g;
-        posGradData[rowStart + d] += g;
+      if (posGradData) {
+        for (let d = 0; d < width; d++) {
+          const g = gradHiddenData[rowStart + d];
+          tokenGradData[tokenRowStart + d] += g;
+          posGradData[rowStart + d] += g;
+        }
+      } else {
+        for (let d = 0; d < width; d++) {
+          tokenGradData[tokenRowStart + d] += gradHiddenData[rowStart + d];
+        }
       }
     }
 
     grads.tokenEmbedding.upload(tokenGradData);
-    grads.positionEmbedding.upload(posGradData);
+    if (posGradData) {
+      grads.positionEmbedding.upload(posGradData);
+    }
     gradHidden.destroy();
 
     return grads;
@@ -541,9 +758,13 @@ export class TransformerLM {
     };
 
     addScaled(target.tokenEmbedding, addition.tokenEmbedding);
-    addScaled(target.positionEmbedding, addition.positionEmbedding);
+    if (!this.config.rope) {
+      addScaled(target.positionEmbedding, addition.positionEmbedding);
+    }
     addScaled(target.finalNormGamma, addition.finalNormGamma);
-    addScaled(target.outputWeight, addition.outputWeight);
+    if (!this.config.tieEmbeddings) {
+      addScaled(target.outputWeight, addition.outputWeight);
+    }
 
     for (let i = 0; i < this.layers.length; i++) {
       const dLayer = target.layers[i];
@@ -564,9 +785,13 @@ export class TransformerLM {
     learningRate: number
   ): void {
     this.tokenEmbedding.optimizerStep(grads.tokenEmbedding, learningRate);
-    this.positionEmbedding.optimizerStep(grads.positionEmbedding, learningRate);
+    if (!this.config.rope) {
+      this.positionEmbedding.optimizerStep(grads.positionEmbedding, learningRate);
+    }
     this.finalNormGamma.optimizerStep(grads.finalNormGamma, learningRate);
-    this.outputWeight.optimizerStep(grads.outputWeight, learningRate);
+    if (!this.config.tieEmbeddings) {
+      this.outputWeight.optimizerStep(grads.outputWeight, learningRate);
+    }
 
     for (let i = 0; i < this.layers.length; i++) {
       this.layers[i].applyGradients(grads.layers[i], learningRate);
@@ -613,9 +838,13 @@ export class TransformerLM {
       decay: boolean;
     }> = [
       { key: "tokenEmbedding", param: this.tokenEmbedding, grad: grads.tokenEmbedding, decay: false },
-      { key: "positionEmbedding", param: this.positionEmbedding, grad: grads.positionEmbedding, decay: false },
+      ...(this.config.rope
+        ? []
+        : [{ key: "positionEmbedding", param: this.positionEmbedding, grad: grads.positionEmbedding, decay: false }]),
       { key: "finalNormGamma", param: this.finalNormGamma, grad: grads.finalNormGamma, decay: false },
-      { key: "outputWeight", param: this.outputWeight, grad: grads.outputWeight, decay: true },
+      ...(this.config.tieEmbeddings
+        ? []
+        : [{ key: "outputWeight", param: this.outputWeight, grad: grads.outputWeight, decay: true }]),
     ];
 
     for (let i = 0; i < this.layers.length; i++) {
@@ -703,14 +932,18 @@ export class TransformerLM {
     fs.mkdirSync(weightsDir, { recursive: true });
 
     saveTensorFile(path.join(weightsDir, "token_embedding.bin"), this.tokenEmbedding);
-    saveTensorFile(path.join(weightsDir, "position_embedding.bin"), this.positionEmbedding);
+    if (!this.config.rope) {
+      saveTensorFile(path.join(weightsDir, "position_embedding.bin"), this.positionEmbedding);
+    }
     saveTensorFile(path.join(weightsDir, "final_norm_gamma.bin"), this.finalNormGamma);
 
     for (let i = 0; i < this.layers.length; i++) {
       this.layers[i].saveWeights(path.join(weightsDir, `layer_${i}`));
     }
 
-    saveTensorFile(path.join(weightsDir, "output_weight.bin"), this.outputWeight);
+    if (!this.config.tieEmbeddings) {
+      saveTensorFile(path.join(weightsDir, "output_weight.bin"), this.outputWeight);
+    }
   }
 
   static loadCheckpoint(directory: string): TransformerLM {
@@ -721,12 +954,20 @@ export class TransformerLM {
     if (!config.activation) {
       config.activation = "leaky_relu";
     }
+    if (config.rope === undefined) {
+      config.rope = false;
+    }
+    if (config.tieEmbeddings === undefined) {
+      config.tieEmbeddings = false;
+    }
 
     const model = new TransformerLM(config);
     const weightsDir = path.join(directory, "weights");
 
     loadTensorFile(path.join(weightsDir, "token_embedding.bin"), model.tokenEmbedding);
-    loadTensorFile(path.join(weightsDir, "position_embedding.bin"), model.positionEmbedding);
+    if (!config.rope) {
+      loadTensorFile(path.join(weightsDir, "position_embedding.bin"), model.positionEmbedding);
+    }
 
     const finalNormPath = path.join(weightsDir, "final_norm_gamma.bin");
     if (fs.existsSync(finalNormPath)) {
@@ -737,7 +978,9 @@ export class TransformerLM {
       model.layers[i].loadWeights(path.join(weightsDir, `layer_${i}`));
     }
 
-    loadTensorFile(path.join(weightsDir, "output_weight.bin"), model.outputWeight);
+    if (!config.tieEmbeddings) {
+      loadTensorFile(path.join(weightsDir, "output_weight.bin"), model.outputWeight);
+    }
 
     return model;
   }
@@ -834,6 +1077,16 @@ class TransformerLayer {
       q.sliceColsTo(qHead, headStart);
       k.sliceColsTo(kHead, headStart);
       v.sliceColsTo(vHead, headStart);
+
+      if (this.config.rope) {
+        const theta = this.config.ropeTheta ?? 10000;
+        qHead.ropeForwardInPlace(0, theta);
+        kHead.ropeForwardInPlace(0, theta);
+        if (cacheActivations) {
+          q.pasteColsFrom(qHead, headStart);
+          k.pasteColsFrom(kHead, headStart);
+        }
+      }
 
       const kHeadT = Tensor.allocate(headWidth, seqLen);
       kHead.transposeTo(kHeadT);
@@ -933,6 +1186,224 @@ class TransformerLayer {
     fc1Act.destroy();
 
     return { output };
+  }
+
+  forwardPrefillIntoKVCache(
+    input: Tensor,
+    kvCache: { k: Tensor; v: Tensor }
+  ): Tensor {
+    const seqLen = input.rows;
+    const width = this.config.embeddingWidth;
+    const heads = this.config.attentionHeads;
+    const headWidth = Math.floor(width / heads);
+    const invSqrtD = 1 / Math.sqrt(headWidth);
+    const theta = this.config.ropeTheta ?? 10000;
+
+    const { output: norm1, rms: rms1 } = rmsNormForward(input, this.ln1Gamma);
+
+    const q = Tensor.allocate(seqLen, width);
+    const k = Tensor.allocate(seqLen, width);
+    const v = Tensor.allocate(seqLen, width);
+
+    norm1.matmulTo(this.qWeight, q);
+    norm1.matmulTo(this.kWeight, k);
+    norm1.matmulTo(this.vWeight, v);
+
+    const attnConcat = Tensor.allocate(seqLen, width);
+
+    for (let h = 0; h < heads; h++) {
+      const headStart = h * headWidth;
+      const qHead = Tensor.allocate(seqLen, headWidth);
+      const kHead = Tensor.allocate(seqLen, headWidth);
+      const vHead = Tensor.allocate(seqLen, headWidth);
+      q.sliceColsTo(qHead, headStart);
+      k.sliceColsTo(kHead, headStart);
+      v.sliceColsTo(vHead, headStart);
+
+      if (this.config.rope) {
+        qHead.ropeForwardInPlace(0, theta);
+        kHead.ropeForwardInPlace(0, theta);
+        k.pasteColsFrom(kHead, headStart);
+      }
+
+      const kHeadT = Tensor.allocate(headWidth, seqLen);
+      kHead.transposeTo(kHeadT);
+
+      const scoresHead = Tensor.allocate(seqLen, seqLen);
+      qHead.matmulTo(kHeadT, scoresHead);
+      scoresHead.scaleInPlace(invSqrtD);
+      scoresHead.applyCausalMask();
+      scoresHead.rowSoftmax();
+
+      const attnOutHead = Tensor.allocate(seqLen, headWidth);
+      scoresHead.matmulTo(vHead, attnOutHead);
+      attnConcat.pasteColsFrom(attnOutHead, headStart);
+
+      qHead.destroy();
+      kHead.destroy();
+      vHead.destroy();
+      kHeadT.destroy();
+      scoresHead.destroy();
+      attnOutHead.destroy();
+    }
+
+    kvCache.k.pasteRowsFrom(k, 0);
+    kvCache.v.pasteRowsFrom(v, 0);
+
+    const attnProj = Tensor.allocate(seqLen, width);
+    attnConcat.matmulTo(this.oWeight, attnProj);
+
+    const residual1 = Tensor.allocate(seqLen, width);
+    residual1.copyFrom(input);
+    residual1.addInPlace(attnProj);
+
+    const { output: norm2, rms: rms2 } = rmsNormForward(residual1, this.ln2Gamma);
+    const fc1 = Tensor.allocate(seqLen, this.config.feedForwardWidth);
+    norm2.matmulTo(this.fc1Weight, fc1);
+    if ((this.config.activation ?? "gelu") === "gelu") {
+      fc1.gelu();
+    } else {
+      fc1.relu();
+    }
+
+    const fc2 = Tensor.allocate(seqLen, width);
+    fc1.matmulTo(this.fc2Weight, fc2);
+
+    const output = Tensor.allocate(seqLen, width);
+    output.copyFrom(residual1);
+    output.addInPlace(fc2);
+
+    norm1.destroy();
+    rms1.destroy();
+    q.destroy();
+    k.destroy();
+    v.destroy();
+    attnConcat.destroy();
+    attnProj.destroy();
+    residual1.destroy();
+    norm2.destroy();
+    rms2.destroy();
+    fc1.destroy();
+    fc2.destroy();
+    return output;
+  }
+
+  forwardStepWithKVCache(
+    input1: Tensor,
+    pos: number,
+    kvCache: { k: Tensor; v: Tensor }
+  ): Tensor {
+    const width = this.config.embeddingWidth;
+    const heads = this.config.attentionHeads;
+    const headWidth = Math.floor(width / heads);
+    const invSqrtD = 1 / Math.sqrt(headWidth);
+    const totalLen = pos + 1;
+    const theta = this.config.ropeTheta ?? 10000;
+
+    const { output: norm1, rms: rms1 } = rmsNormForward(input1, this.ln1Gamma);
+
+    const q1 = Tensor.allocate(1, width);
+    const k1 = Tensor.allocate(1, width);
+    const v1 = Tensor.allocate(1, width);
+
+    norm1.matmulTo(this.qWeight, q1);
+    norm1.matmulTo(this.kWeight, k1);
+    norm1.matmulTo(this.vWeight, v1);
+
+    if (this.config.rope) {
+      for (let h = 0; h < heads; h++) {
+        const headStart = h * headWidth;
+        const qHead1 = Tensor.allocate(1, headWidth);
+        const kHead1 = Tensor.allocate(1, headWidth);
+        q1.sliceColsTo(qHead1, headStart);
+        k1.sliceColsTo(kHead1, headStart);
+        qHead1.ropeForwardInPlace(pos, theta);
+        kHead1.ropeForwardInPlace(pos, theta);
+        q1.pasteColsFrom(qHead1, headStart);
+        k1.pasteColsFrom(kHead1, headStart);
+        qHead1.destroy();
+        kHead1.destroy();
+      }
+    }
+
+    kvCache.k.pasteRowsFrom(k1, pos);
+    kvCache.v.pasteRowsFrom(v1, pos);
+
+    const kPrefix = Tensor.allocate(totalLen, width);
+    const vPrefix = Tensor.allocate(totalLen, width);
+    kvCache.k.sliceRowsTo(kPrefix, 0);
+    kvCache.v.sliceRowsTo(vPrefix, 0);
+
+    const attnConcat = Tensor.allocate(1, width);
+
+    for (let h = 0; h < heads; h++) {
+      const headStart = h * headWidth;
+      const qHead1 = Tensor.allocate(1, headWidth);
+      const kHeadAll = Tensor.allocate(totalLen, headWidth);
+      const vHeadAll = Tensor.allocate(totalLen, headWidth);
+
+      q1.sliceColsTo(qHead1, headStart);
+      kPrefix.sliceColsTo(kHeadAll, headStart);
+      vPrefix.sliceColsTo(vHeadAll, headStart);
+
+      const kHeadAllT = Tensor.allocate(headWidth, totalLen);
+      kHeadAll.transposeTo(kHeadAllT);
+
+      const scoresHead = Tensor.allocate(1, totalLen);
+      qHead1.matmulTo(kHeadAllT, scoresHead);
+      scoresHead.scaleInPlace(invSqrtD);
+      scoresHead.rowSoftmax();
+
+      const attnOutHead = Tensor.allocate(1, headWidth);
+      scoresHead.matmulTo(vHeadAll, attnOutHead);
+      attnConcat.pasteColsFrom(attnOutHead, headStart);
+
+      qHead1.destroy();
+      kHeadAll.destroy();
+      vHeadAll.destroy();
+      kHeadAllT.destroy();
+      scoresHead.destroy();
+      attnOutHead.destroy();
+    }
+
+    const attnProj = Tensor.allocate(1, width);
+    attnConcat.matmulTo(this.oWeight, attnProj);
+
+    const residual1 = Tensor.allocate(1, width);
+    residual1.copyFrom(input1);
+    residual1.addInPlace(attnProj);
+
+    const { output: norm2, rms: rms2 } = rmsNormForward(residual1, this.ln2Gamma);
+    const fc1 = Tensor.allocate(1, this.config.feedForwardWidth);
+    norm2.matmulTo(this.fc1Weight, fc1);
+    if ((this.config.activation ?? "gelu") === "gelu") {
+      fc1.gelu();
+    } else {
+      fc1.relu();
+    }
+
+    const fc2 = Tensor.allocate(1, width);
+    fc1.matmulTo(this.fc2Weight, fc2);
+
+    const output = Tensor.allocate(1, width);
+    output.copyFrom(residual1);
+    output.addInPlace(fc2);
+
+    norm1.destroy();
+    rms1.destroy();
+    q1.destroy();
+    k1.destroy();
+    v1.destroy();
+    kPrefix.destroy();
+    vPrefix.destroy();
+    attnConcat.destroy();
+    attnProj.destroy();
+    residual1.destroy();
+    norm2.destroy();
+    rms2.destroy();
+    fc1.destroy();
+    fc2.destroy();
+    return output;
   }
 
   backwardWithCache(
@@ -1036,6 +1507,12 @@ class TransformerLayer {
 
       const gradKHead = Tensor.allocate(seqLen, headWidth);
       gradKHead.backwardTo(gradProbsHead, qHead);
+
+      if (this.config.rope) {
+        const theta = this.config.ropeTheta ?? 10000;
+        gradQHead.ropeBackwardInPlace(0, theta);
+        gradKHead.ropeBackwardInPlace(0, theta);
+      }
 
       gradQ.pasteColsFrom(gradQHead, headStart);
       gradK.pasteColsFrom(gradKHead, headStart);
@@ -1158,10 +1635,11 @@ export function topKSample(
   logits: Float32Array,
   temperature = 0.5,
   topK = 10,
-  tokenizer?: Pick<Tokenizer, "padId" | "unkId" | "bosId">,
+  tokenizer?: Pick<Tokenizer, "padId" | "unkId" | "bosId" | "eosId">,
   topP = 0.9,
   repetitionPenalty = 1.15,
-  recentTokenIds?: number[]
+  recentTokenIds?: number[],
+  suppressEos = false
 ): number {
   const safeTemp = Math.max(0.05, temperature);
   const recentSet =
@@ -1174,7 +1652,10 @@ export function topKSample(
   for (let i = 0; i < logits.length; i++) {
     if (
       tokenizer &&
-      (i === tokenizer.padId || i === tokenizer.unkId || i === tokenizer.bosId)
+      (i === tokenizer.padId ||
+        i === tokenizer.unkId ||
+        i === tokenizer.bosId ||
+        (suppressEos && i === tokenizer.eosId))
     ) {
       continue;
     }
@@ -1245,56 +1726,86 @@ export function generateTextWithModel(
   topP = 0.9,
   repetitionPenalty = 1.15
 ): string {
-  let inputIds = encodePrompt(tokenizer, prompt);
-  if (inputIds.length > model.config.contextLength) {
-    inputIds = inputIds.slice(-model.config.contextLength);
+  let windowIds = encodePrompt(tokenizer, prompt);
+  if (windowIds.length > model.config.contextLength) {
+    windowIds = windowIds.slice(-model.config.contextLength);
+  }
+  if (windowIds.length === 0 || maxNewTokens <= 0) {
+    return "";
   }
 
   const generatedIds: number[] = [];
+  const ropeEnabled = Boolean(model.config.rope);
+  const cacheCapacity = ropeEnabled
+    ? Math.max(model.config.contextLength, windowIds.length + maxNewTokens)
+    : model.config.contextLength;
 
-  for (let i = 0; i < maxNewTokens; i++) {
-    const inputTensor = Tensor.fromArray(
-      new Float32Array(inputIds),
-      inputIds.length,
+  let kvCache = model.createKVCache(cacheCapacity);
+  let logitsTensor: Tensor | null = null;
+
+  try {
+    const prefillTensor = Tensor.fromArray(
+      new Float32Array(windowIds),
+      windowIds.length,
       1
     );
+    logitsTensor = model.prefillWithCache(prefillTensor, kvCache, true);
+    prefillTensor.destroy();
 
-    const { hidden, logits } = model.forward(inputTensor, true);
-    inputTensor.destroy();
-    hidden.destroy();
+    for (let i = 0; i < maxNewTokens; i++) {
+      const lastRowStart = (logitsTensor.rows - 1) * logitsTensor.cols;
+      const lastLogits = logitsTensor.download().slice(lastRowStart);
+      logitsTensor.destroy();
+      logitsTensor = null;
 
-    if (!logits) {
-      throw new Error("Forward pass failed to return logits.");
+      const hasContentToken = generatedIds.some((id) => id !== tokenizer.nlId);
+      const nextToken = topKSample(
+        lastLogits,
+        temperature,
+        topK,
+        tokenizer,
+        topP,
+        repetitionPenalty,
+        windowIds,
+        !hasContentToken
+      );
+
+      if (nextToken === tokenizer.eosId) {
+        break;
+      }
+
+      generatedIds.push(nextToken);
+      const partial = decodeTokens(tokenizer, generatedIds);
+      const docSepIdx = partial.indexOf("===");
+      if (docSepIdx !== -1) {
+        return partial.slice(0, docSepIdx).trimEnd();
+      }
+
+      if (i + 1 >= maxNewTokens) {
+        break;
+      }
+
+      windowIds = [...windowIds, nextToken];
+      if (!ropeEnabled && kvCache.seqLen >= kvCache.maxSeqLen) {
+        model.destroyKVCache(kvCache);
+        windowIds = windowIds.slice(-(model.config.contextLength - 1));
+        kvCache = model.createKVCache(cacheCapacity);
+        const reTensor = Tensor.fromArray(
+          new Float32Array(windowIds),
+          windowIds.length,
+          1
+        );
+        logitsTensor = model.prefillWithCache(reTensor, kvCache, true);
+        reTensor.destroy();
+      } else {
+        logitsTensor = model.stepWithCache(nextToken, kvCache);
+      }
     }
-
-    const lastRowStart = (logits.rows - 1) * logits.cols;
-    const lastLogits = logits.download().slice(lastRowStart);
-    logits.destroy();
-
-    const nextToken = topKSample(
-      lastLogits,
-      temperature,
-      topK,
-      tokenizer,
-      topP,
-      repetitionPenalty,
-      inputIds
-    );
-    if (nextToken === tokenizer.eosId) {
-      break;
+  } finally {
+    if (logitsTensor) {
+      logitsTensor.destroy();
     }
-
-    generatedIds.push(nextToken);
-    const partial = decodeTokens(tokenizer, generatedIds);
-    const docSepIdx = partial.indexOf("===");
-    if (docSepIdx !== -1) {
-      return partial.slice(0, docSepIdx).trimEnd();
-    }
-
-    inputIds = [...inputIds, nextToken];
-    if (inputIds.length > model.config.contextLength) {
-      inputIds = inputIds.slice(-model.config.contextLength);
-    }
+    model.destroyKVCache(kvCache);
   }
 
   return decodeTokens(tokenizer, generatedIds);

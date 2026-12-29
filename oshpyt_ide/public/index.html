@@ -287,6 +287,16 @@
             <input id="train-lr" type="number" step="0.0005" min="0.0001" max="0.1" value="0.0025" />
           </label>
         </div>
+        <div class="grid-2">
+          <label class="field">
+            <span>SFT Mask (Assistant)</span>
+            <input id="train-sftmask" type="checkbox" />
+          </label>
+          <label class="field">
+            <span>Fine-Tune Existing</span>
+            <input id="train-initexisting" type="checkbox" />
+          </label>
+        </div>
         <button id="btn-train" class="btn btn-secondary full-width">Start Training</button>
         <div class="chart-legend">
           <span class="legend-train">&#9632; Train Loss</span>

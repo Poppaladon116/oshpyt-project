@@ -228,3 +228,40 @@ test("Local Interactions protocol supports stateful turns, system_instruction, s
   expect(streamEvents[streamEvents.length - 2].event_type).toBe("step.stop");
   expect(streamEvents[streamEvents.length - 1].event_type).toBe("interaction.completed");
 }, 30_000);
+
+test("Local provider unlocks offline SVG generateImage and buildApp without external API keys", async () => {
+  const { cp } = await import("node:fs/promises");
+  const modelSrc = join(process.cwd(), "models", "oshpyt_transformer_v1");
+  if (!existsSync(modelSrc)) {
+    return;
+  }
+
+  await cp(modelSrc, join(scratchDir, "models", "oshpyt_transformer_v1"), { recursive: true });
+
+  const bridge = new OshpytAIBridge({ rootDir: scratchDir, provider: "local" });
+  const status = bridge.getStatus();
+  expect(status.activeProvider).toBe("local");
+  expect(status.models.image).toContain("svg");
+
+  const svgReqPath = join(scratchDir, "out", "local_art.png");
+  const imgRes = await bridge.generateImage("Golden sunrise wave", svgReqPath);
+  expect(imgRes.provider).toBe("local");
+  expect(imgRes.mimeType).toBe("image/svg+xml");
+  expect(imgRes.path.endsWith(".svg")).toBe(true);
+  expect(existsSync(imgRes.path)).toBe(true);
+  expect(readFileSync(imgRes.path, "utf8")).toContain("<svg");
+
+  const appDir = join(scratchDir, "out", "local_app");
+  const appRes = await bridge.buildApp("Simple unit calculator", appDir);
+  expect(appRes.provider).toBe("local");
+  expect(appRes.files).toContain("index.html");
+  expect(existsSync(join(appDir, "index.html"))).toBe(true);
+
+  try {
+    const codeRes = await bridge.writeOshpyt("Print 7 in OSHPYT", join(scratchDir, "out", "local.oshpyt"));
+    expect(codeRes.provider).toBe("local");
+    expect(codeRes.verified).toBe(true);
+  } catch (err) {
+    expect((err as Error).message).toMatch(/did not pass parser verification/);
+  }
+}, 30_000);
