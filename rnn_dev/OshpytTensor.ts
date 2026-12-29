@@ -1,14 +1,29 @@
 import koffi from "koffi";
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-const nativeLibraryPath = fileURLToPath(
-  new URL("../oshpyt_engine.dll", import.meta.url)
-);
+const nativeNames =
+  process.platform === "win32"
+    ? ["oshpyt_engine_avx2.dll", "oshpyt_engine.dll"]
+    : process.platform === "darwin"
+      ? ["liboshpyt_engine_avx2.dylib", "liboshpyt_engine.dylib"]
+      : ["liboshpyt_engine_avx2.so", "liboshpyt_engine.so"];
+
+const candidateLibraryPaths = nativeNames.flatMap((name) => [
+  fileURLToPath(new URL(`../${name}`, import.meta.url)),
+  fileURLToPath(new URL(`../../${name}`, import.meta.url)),
+]);
+const nativeLibraryPath =
+  candidateLibraryPaths.find((p) => existsSync(p)) ?? candidateLibraryPaths[0];
 
 const lib = koffi.load(nativeLibraryPath);
 
 const oshpyt_init = lib.func(
   "void oshpyt_init()"
+);
+
+const oshpyt_zero = lib.func(
+  "void oshpyt_zero(float *data, int size)"
 );
 
 const oshpyt_set_point = lib.func(
@@ -47,8 +62,80 @@ const oshpyt_relu = lib.func(
   "void oshpyt_relu(float *data, int size)"
 );
 
+const oshpyt_relu_backward = lib.func(
+  "void oshpyt_relu_backward(float *activation, float *gradient, int size)"
+);
+
+const oshpyt_add = lib.func(
+  "void oshpyt_add(float *A, float *B, int size)"
+);
+
+const oshpyt_sub = lib.func(
+  "void oshpyt_sub(float *A, float *B, int size)"
+);
+
+const oshpyt_mul = lib.func(
+  "void oshpyt_mul(float *A, float *B, int size)"
+);
+
+const oshpyt_gelu = lib.func(
+  "void oshpyt_gelu(float *data, int size)"
+);
+
+const oshpyt_gelu_backward = lib.func(
+  "void oshpyt_gelu_backward(float *pre_activation, float *gradient, int size)"
+);
+
+const oshpyt_scale = lib.func(
+  "void oshpyt_scale(float *data, int size, float factor)"
+);
+
+const oshpyt_copy = lib.func(
+  "void oshpyt_copy(float *src, float *dst, int size)"
+);
+
+const oshpyt_transpose = lib.func(
+  "void oshpyt_transpose(float *src, float *dst, int rows, int cols)"
+);
+
+const oshpyt_causal_mask = lib.func(
+  "void oshpyt_causal_mask(float *scores, int rows, int cols)"
+);
+
+const oshpyt_row_softmax = lib.func(
+  "void oshpyt_row_softmax(float *data, int rows, int cols)"
+);
+
+const oshpyt_row_softmax_backward = lib.func(
+  "void oshpyt_row_softmax_backward(float *probs, float *grad, int rows, int cols)"
+);
+
 const oshpyt_softmax = lib.func(
   "void oshpyt_softmax(float *data, int size)"
+);
+
+const oshpyt_rmsnorm_forward = lib.func(
+  "void oshpyt_rmsnorm_forward(float *x, float *gamma, float *out, float *inv_rms, int rows, int cols, float eps)"
+);
+
+const oshpyt_rmsnorm_backward = lib.func(
+  "void oshpyt_rmsnorm_backward(float *x, float *gamma, float *inv_rms, float *dy, float *dx, float *dgamma, int rows, int cols)"
+);
+
+const oshpyt_slice_cols = lib.func(
+  "void oshpyt_slice_cols(float *src, float *dst, int rows, int src_cols, int col_offset, int dst_cols)"
+);
+
+const oshpyt_paste_cols = lib.func(
+  "void oshpyt_paste_cols(float *src, float *dst, int rows, int src_cols, int dst_cols, int col_offset)"
+);
+
+const oshpyt_sum_sq = lib.func(
+  "float oshpyt_sum_sq(float *data, int size)"
+);
+
+const oshpyt_adamw_step = lib.func(
+  "void oshpyt_adamw_step(float *param, float *grad, float *m, float *v, int size, float lr, float beta1, float beta2, float eps, float weight_decay, float grad_scale, float inv_bc1, float inv_bc2)"
 );
 
 const oshpyt_free = lib.func(
@@ -145,6 +232,10 @@ export class Tensor {
     oshpyt_upload(data, this.ptr, data.length);
   }
 
+  upload(data: Float32Array): void {
+    this.update(data);
+  }
+
   setPoint(index: number, value = 1.0): void {
     this.assertAlive();
 
@@ -161,10 +252,106 @@ export class Tensor {
     oshpyt_set_point(this.ptr, this.size, index, value);
   }
 
-  add(_other: Tensor): never {
-    throw new Error(
-      "Tensor.add is unavailable: the installed oshpyt_engine.dll does not export oshpyt_add."
-    );
+  addInPlace(other: Tensor): void {
+    this.assertAlive();
+    other.assertAlive();
+
+    if (this.rows !== other.rows || this.cols !== other.cols) {
+      throw new Error(
+        `Tensor add mismatch: ${this.rows}x${this.cols} vs ${other.rows}x${other.cols}.`
+      );
+    }
+
+    oshpyt_add(this.ptr, other.ptr, this.size);
+  }
+
+  add(other: Tensor): void {
+    this.addInPlace(other);
+  }
+
+  subInPlace(other: Tensor): void {
+    this.assertAlive();
+    other.assertAlive();
+
+    if (this.rows !== other.rows || this.cols !== other.cols) {
+      throw new Error(
+        `Tensor sub mismatch: ${this.rows}x${this.cols} vs ${other.rows}x${other.cols}.`
+      );
+    }
+
+    oshpyt_sub(this.ptr, other.ptr, this.size);
+  }
+
+  mulInPlace(other: Tensor): void {
+    this.assertAlive();
+    other.assertAlive();
+
+    if (this.rows !== other.rows || this.cols !== other.cols) {
+      throw new Error(
+        `Tensor mul mismatch: ${this.rows}x${this.cols} vs ${other.rows}x${other.cols}.`
+      );
+    }
+
+    oshpyt_mul(this.ptr, other.ptr, this.size);
+  }
+
+  scaleInPlace(factor: number): void {
+    this.assertAlive();
+
+    if (!Number.isFinite(factor)) {
+      throw new TypeError(`Scale factor must be finite; received ${factor}.`);
+    }
+
+    oshpyt_scale(this.ptr, this.size, factor);
+  }
+
+  copyFrom(source: Tensor): void {
+    this.assertAlive();
+    source.assertAlive();
+
+    if (this.rows !== source.rows || this.cols !== source.cols) {
+      throw new Error(
+        `Tensor copy mismatch: ${this.rows}x${this.cols} vs ${source.rows}x${source.cols}.`
+      );
+    }
+
+    oshpyt_copy(source.ptr, this.ptr, this.size);
+  }
+
+  transposeTo(target: Tensor): void {
+    this.assertAlive();
+    target.assertAlive();
+
+    if (target.rows !== this.cols || target.cols !== this.rows) {
+      throw new Error(
+        `Transpose mismatch: ${this.rows}x${this.cols} cannot transpose to ${target.rows}x${target.cols}.`
+      );
+    }
+
+    oshpyt_transpose(this.ptr, target.ptr, this.rows, this.cols);
+  }
+
+  applyCausalMask(): void {
+    this.assertAlive();
+    oshpyt_causal_mask(this.ptr, this.rows, this.cols);
+  }
+
+  rowSoftmax(): void {
+    this.assertAlive();
+    oshpyt_row_softmax(this.ptr, this.rows, this.cols);
+  }
+
+  rowSoftmaxBackwardFrom(probs: Tensor): void {
+    this.assertAlive();
+    probs.assertAlive();
+
+    if (this.rows !== probs.rows || this.cols !== probs.cols) {
+      throw new Error(
+        `Row-softmax backward mismatch: grad=${this.rows}x${this.cols}, probs=${probs.rows}x${probs.cols}.`
+      );
+    }
+
+    oshpyt_row_softmax_backward(probs.ptr, this.ptr, this.rows, this.cols);
   }
 
   matmulTo(weights: Tensor, target: Tensor): void {
@@ -258,15 +445,146 @@ export class Tensor {
     oshpyt_relu(this.ptr, this.size);
   }
 
-  reluBackwardFrom(_activation: Tensor): never {
-    throw new Error(
-      "reluBackwardFrom is unavailable: the installed oshpyt_engine.dll does not export oshpyt_relu_backward."
-    );
+  reluBackwardFrom(activation: Tensor): void {
+    this.assertAlive();
+    activation.assertAlive();
+
+    if (this.size !== activation.size) {
+      throw new Error(
+        `Leaky-ReLU backward mismatch: gradient=${this.size}, activation=${activation.size}.`
+      );
+    }
+
+    oshpyt_relu_backward(activation.ptr, this.ptr, this.size);
+  }
+
+  reluBackward(activation: Tensor): void {
+    this.reluBackwardFrom(activation);
+  }
+
+  gelu(): void {
+    this.assertAlive();
+    oshpyt_gelu(this.ptr, this.size);
+  }
+
+  geluBackwardFrom(preActivation: Tensor): void {
+    this.assertAlive();
+    preActivation.assertAlive();
+
+    if (this.size !== preActivation.size) {
+      throw new Error(
+        `GELU backward mismatch: gradient=${this.size}, preActivation=${preActivation.size}.`
+      );
+    }
+
+    oshpyt_gelu_backward(preActivation.ptr, this.ptr, this.size);
   }
 
   softmax(): void {
     this.assertAlive();
     oshpyt_softmax(this.ptr, this.size);
+  }
+
+  rmsNormTo(gamma: Tensor, output: Tensor, invRms: Tensor, eps = 1e-5): void {
+    this.assertAlive();
+    gamma.assertAlive();
+    output.assertAlive();
+    invRms.assertAlive();
+    oshpyt_rmsnorm_forward(
+      this.ptr,
+      gamma.ptr,
+      output.ptr,
+      invRms.ptr,
+      this.rows,
+      this.cols,
+      eps
+    );
+  }
+
+  rmsNormBackwardTo(
+    gamma: Tensor,
+    invRms: Tensor,
+    gradOutput: Tensor,
+    gradInput: Tensor,
+    gradGamma: Tensor
+  ): void {
+    this.assertAlive();
+    gamma.assertAlive();
+    invRms.assertAlive();
+    gradOutput.assertAlive();
+    gradInput.assertAlive();
+    gradGamma.assertAlive();
+    oshpyt_rmsnorm_backward(
+      this.ptr,
+      gamma.ptr,
+      invRms.ptr,
+      gradOutput.ptr,
+      gradInput.ptr,
+      gradGamma.ptr,
+      this.rows,
+      this.cols
+    );
+  }
+
+  sliceColsTo(target: Tensor, colOffset: number): void {
+    this.assertAlive();
+    target.assertAlive();
+    if (this.rows !== target.rows || colOffset < 0 || colOffset + target.cols > this.cols) {
+      throw new Error(
+        `sliceColsTo mismatch: ${this.rows}x${this.cols} offset=${colOffset} -> ${target.rows}x${target.cols}.`
+      );
+    }
+    oshpyt_slice_cols(this.ptr, target.ptr, this.rows, this.cols, colOffset, target.cols);
+  }
+
+  pasteColsFrom(source: Tensor, colOffset: number): void {
+    this.assertAlive();
+    source.assertAlive();
+    if (this.rows !== source.rows || colOffset < 0 || colOffset + source.cols > this.cols) {
+      throw new Error(
+        `pasteColsFrom mismatch: ${source.rows}x${source.cols} -> ${this.rows}x${this.cols} offset=${colOffset}.`
+      );
+    }
+    oshpyt_paste_cols(source.ptr, this.ptr, this.rows, source.cols, this.cols, colOffset);
+  }
+
+  sumSq(): number {
+    this.assertAlive();
+    return oshpyt_sum_sq(this.ptr, this.size);
+  }
+
+  adamWStep(
+    gradient: Tensor,
+    m: Tensor,
+    v: Tensor,
+    lr: number,
+    beta1: number,
+    beta2: number,
+    eps: number,
+    weightDecay: number,
+    gradScale: number,
+    invBc1: number,
+    invBc2: number
+  ): void {
+    this.assertAlive();
+    gradient.assertAlive();
+    m.assertAlive();
+    v.assertAlive();
+    oshpyt_adamw_step(
+      this.ptr,
+      gradient.ptr,
+      m.ptr,
+      v.ptr,
+      this.size,
+      lr,
+      beta1,
+      beta2,
+      eps,
+      weightDecay,
+      gradScale,
+      invBc1,
+      invBc2
+    );
   }
 
   optimizerStep(gradient: Tensor, learningRate: number): void {

@@ -1,0 +1,38 @@
+-- OSHPYT LLM & Native Tensor Engine Demo
+
+Call Print("=== OSHPYT Native Math & Tensor Check ===")
+Create mathCheck as Number
+Set mathCheck to Sqrt(16) + Floor(Log(Exp(2)))
+Call Print("Sqrt(16) + Floor(Log(Exp(2))) = " + ToString(mathCheck))
+
+Create matA as Number
+Set matA to TensorFromList([1, 2, 3, 4], 2, 2)
+Create matB as Number
+Set matB to TensorFromList([5, 6, 7, 8], 2, 2)
+Create matC as Number
+Set matC to Call TensorMatmul(matA, matB)
+Call Print("TensorMatmul result: " + ToString(TensorToList(matC)))
+Call TensorDestroy(matA)
+Call TensorDestroy(matB)
+Call TensorDestroy(matC)
+
+Call Print("=== OSHPYT Transformer LLM Check ===")
+Create model as Number
+Set model to LoadModel("models/oshpyt_transformer_v1")
+
+Create info as Dict
+Set info to ModelInfo(model)
+Call Print("Loaded vocabSize: " + ToString(info["vocabSize"]))
+Call Print("Context length: " + ToString(info["contextLength"]))
+
+Create prompt as String
+Set prompt to "The sun"
+Create tokenIds as List
+Set tokenIds to TokenizeText(model, prompt)
+Call Print("Prompt token IDs: " + ToString(tokenIds))
+
+Create output as String
+Set output to GenerateText(model, prompt, 16, 0.8)
+Call Print("Generated: " + prompt + " " + output)
+
+Call DestroyModel(model)

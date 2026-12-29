@@ -6,12 +6,16 @@ Define CreateToken(tokenType, tokenValue) {
 }
 
 Define IsDigit(character) {
-  Return character >= "0" and character <= "9"
+  Create code as Number
+  Set code to CharCode(character)
+  Return code >= 48 and code <= 57
 }
 
 Define IsAlpha(character) {
-  Return (character >= "a" and character <= "z") or
-         (character >= "A" and character <= "Z") or
+  Create code as Number
+  Set code to CharCode(character)
+  Return (code >= 97 and code <= 122) or
+         (code >= 65 and code <= 90) or
          character == "_"
 }
 

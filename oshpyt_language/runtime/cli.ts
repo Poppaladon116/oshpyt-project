@@ -1,14 +1,7 @@
-import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
-import { lex } from "./lexer";
 import { Interpreter } from "./interpreter";
-import { Parser } from "./parser";
-
-type ProgramFile = {
-  file: string;
-  nodes: ReturnType<Parser["parse"]>;
-};
+import { ModuleRunner } from "./module-runner";
 
 function printUsage(): void {
   process.stderr.write(
@@ -31,24 +24,12 @@ async function main(): Promise<void> {
   });
 
   try {
-    const programs: ProgramFile[] = files.map((file) => {
-      const source = readFileSync(file, "utf8");
-      const nodes = new Parser(lex(source)).parse();
-
-      return { file, nodes };
-    });
-
     const interpreter = new Interpreter(async (prompt) =>
       readline.question(prompt)
     );
+    const runner = new ModuleRunner(interpreter);
 
-    for (const program of programs) {
-      interpreter.register(program.nodes, program.file);
-    }
-
-    for (const program of programs) {
-      await interpreter.executeTopLevelCalls(program.nodes);
-    }
+    await runner.runFiles(files);
   } catch (error) {
     const message =
       error instanceof Error

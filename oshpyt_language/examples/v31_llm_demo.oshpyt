@@ -1,0 +1,81 @@
+-- OSHPYT v3.1 Master Specification Demo (BPE + GELU + Top-K + Tensor Literals)
+
+Import ml.tensor as Tensor;
+Import ml.tokenizer as Tokenizer;
+Import ml.transformer as Transformer;
+Import ml.io as IO;
+
+Constant TOKENIZER_PATH is "models/oshpyt_transformer_v1/tokenizer";
+Constant MODEL_PATH is "models/oshpyt_transformer_v1";
+Constant MAX_NEW_TOKENS is 24;
+Constant TEMPERATURE is 0.8;
+Constant TOP_K is 40;
+
+Global tokenizer as Tokenizer;
+Global model as Model;
+
+Define generate(prompt) {
+  Create token_ids as List;
+  Set token_ids to Tokenizer.Encode(tokenizer, prompt, false);
+
+  Create produced as List;
+  Set produced to [];
+
+  Create context_ids as List;
+  Create logits as Tensor;
+  Create final_logits as Tensor;
+  Create next_id as Number;
+
+  Repeat MAX_NEW_TOKENS times {
+    Set context_ids to Tensor.TakeLast(token_ids, Transformer.ContextLength(model));
+    Set logits to Transformer.Forward(model, context_ids);
+    Set final_logits to Tensor.LastRow(logits);
+    Set next_id to Tensor.TopKSample(final_logits, TEMPERATURE, TOP_K);
+
+    Call Tensor.Destroy(logits);
+    Call Tensor.Destroy(final_logits);
+
+    When next_id == Tokenizer.EOSId(tokenizer) then {
+      Break;
+    };
+
+    Set token_ids to Tensor.Append(token_ids, next_id);
+    Set produced to Tensor.Append(produced, next_id);
+  };
+
+  Return Tokenizer.Decode(tokenizer, produced);
+} Returns String;
+
+{
+  Create mat as Tensor;
+  Set mat to Tensor [
+    [1, 2, 3],
+    [4, 5, 6]
+  ];
+  Create mat_t as Tensor;
+  Set mat_t to Tensor.Transpose(mat);
+  Create gelu_row as Tensor;
+  Set gelu_row to Tensor.GELU(mat[0, :]);
+
+  Log "Tensor literal shape: " + ToString(mat.shape);
+  Log "Transposed shape: " + ToString(mat_t.shape);
+  Log "Row 0 GELU: " + ToString(Tensor.ToList(gelu_row));
+
+  Call Tensor.Destroy(mat);
+  Call Tensor.Destroy(mat_t);
+  Call Tensor.Destroy(gelu_row);
+
+  When not IO.Exists(MODEL_PATH) then {
+    Fail "Trained checkpoint missing at " + MODEL_PATH;
+  };
+
+  Set tokenizer to Tokenizer.Load(TOKENIZER_PATH);
+  Set model to Transformer.Load(MODEL_PATH, "cpu");
+
+  Create answer as String;
+  Set answer to Call generate("The clouds");
+  Log "Prompt: The clouds";
+  Log "Generated: The clouds " + answer;
+
+  Call Transformer.Destroy(model);
+}

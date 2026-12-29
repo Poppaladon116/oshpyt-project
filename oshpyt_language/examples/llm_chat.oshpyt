@@ -1,0 +1,27 @@
+-- Interactive OSHPYT Transformer Chat Driver
+
+Create model as Number
+Set model to LoadModel("models/oshpyt_transformer_v1")
+
+Create info as Dict
+Set info to ModelInfo(model)
+Call Print("OSHPYT Transformer Chat Ready (vocabSize=" + ToString(info["vocabSize"]) + ")")
+Call Print("Type 'exit' to quit.")
+
+Create running as Boolean
+Set running to true
+
+While running {
+  Create userPrompt as String
+  Set userPrompt to Input("You> ")
+
+  When userPrompt == "exit" or userPrompt == "" then {
+    Set running to false
+  } Otherwise {
+    Create reply as String
+    Set reply to GenerateText(model, userPrompt, 24, 0.8)
+    Call Print("OSHPYT> " + userPrompt + " " + reply)
+  }
+}
+
+Call DestroyModel(model)

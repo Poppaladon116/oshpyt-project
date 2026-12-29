@@ -1,0 +1,10 @@
+{
+  "vocabSize": 2048,
+  "contextLength": 128,
+  "embeddingWidth": 128,
+  "attentionHeads": 4,
+  "layerCount": 8,
+  "feedForwardWidth": 512,
+  "dropout": 0.12,
+  "activation": "gelu"
+}

@@ -1,0 +1,290 @@
+User: How do I declare and print a variable in OSHPYT?
+Assistant: Use Create to declare a typed variable, Set to assign a value, and Call Print or Log to output it.
+Create name as String;
+Set name to "OSHPYT";
+Log "Hello, " + name;
+User: Can I change the variable later?
+Assistant: Yes, as long as the new value matches the declared type. Use Constant instead if it should stay immutable.
+===
+User: Write an OSHPYT function that adds two numbers and returns the result.
+Assistant:
+Define Add(left, right) {
+  Return left + right;
+} Returns Number;
+
+Create total as Number;
+Set total to Call Add(19, 23);
+Log total;
+===
+User: How do conditionals work in OSHPYT?
+Assistant: OSHPYT uses When ... then { ... } Otherwise { ... } blocks with Boolean conditions.
+Create score as Number;
+Set score to 88;
+When score >= 80 then {
+  Log "Pass";
+} Otherwise {
+  Log "Retry";
+};
+User: What logical operators are supported?
+Assistant: You can combine conditions with and, or, and not.
+===
+User: Show me how to loop over a list in OSHPYT.
+Assistant: Use a While loop with an index variable and .length or Length().
+Create items as List;
+Set items to ["alpha", "beta", "gamma"];
+Create idx as Number;
+Set idx to 0;
+While idx < items.length {
+  Log items[idx];
+  Set idx to idx + 1;
+};
+===
+User: How do I stop a loop early in OSHPYT?
+Assistant: Use Break to exit the loop immediately, or Continue to skip to the next iteration.
+Create n as Number;
+Set n to 0;
+While n < 10 {
+  Set n to n + 1;
+  When n % 2 == 0 then {
+    Continue;
+  };
+  When n > 7 then {
+    Break;
+  };
+  Log n;
+};
+===
+User: How do I create a dictionary in OSHPYT v3.1?
+Assistant: Use curly braces with key-value pairs and index keys with brackets.
+Create token as Dict;
+Set token to {"type": "IDENT", "value": "count"};
+Log token["type"];
+Log token["value"];
+User: How do I list all keys in a dictionary?
+Assistant: Call Keys(token) to get a List of keys, or Contains(token, "type") to check if a key exists.
+===
+User: How do I slice a list or string in OSHPYT v3.1?
+Assistant: Use Python-style start:stop:stride subscripts inside square brackets.
+Create nums as List;
+Set nums to [10, 20, 30, 40, 50];
+Log nums[1:4];
+Log nums[0:5:2];
+Create word as String;
+Set word to "transformer";
+Log word[:5];
+===
+User: How do I create a matrix using a Tensor literal?
+Assistant: Write Tensor followed by nested rectangular lists.
+Import ml.tensor as Tensor;
+Create m as Tensor;
+Set m to Tensor [
+  [1, 2, 3],
+  [4, 5, 6]
+];
+Log m.shape;
+Log m[1, 2];
+Log Tensor.ToList(m[0, :]);
+Call Tensor.Destroy(m);
+===
+User: What happens if a Tensor literal has uneven row lengths?
+Assistant: The runtime checks rectangularity and throws a ragged tensor literal error.
+===
+User: How does matrix multiplication work with the native C++ engine?
+Assistant: Import ml.tensor as Tensor and call Tensor.MatMul(a, b) or use TensorMatmul.
+Import ml.tensor as Tensor;
+Create a as Tensor;
+Set a to Tensor [[1, 2], [3, 4]];
+Create b as Tensor;
+Set b to Tensor [[5, 6], [7, 8]];
+Create c as Tensor;
+Set c to Tensor.MatMul(a, b);
+Log Tensor.ToList(c);
+Call Tensor.Destroy(a);
+Call Tensor.Destroy(b);
+Call Tensor.Destroy(c);
+===
+User: Explain what BPE tokenization does in this Transformer.
+Assistant: Byte-Pair Encoding starts from individual characters and merges the most frequent adjacent symbol pairs into subwords.
+User: Why is that better than splitting only on spaces?
+Assistant: Subword BPE avoids unknown tokens on unseen words and handles punctuation cleanly while keeping vocabulary size compact.
+===
+User: How does causal self-attention prevent looking at future tokens?
+Assistant: Attention scores above the main diagonal are masked to a large negative value before row softmax, so future positions get zero weight.
+User: Why do we scale dot products by the square root of head width?
+Assistant: Scaling keeps logit variance stable so softmax gradients do not saturate as head dimension grows.
+===
+User: What activation and normalization does the OSHPYT Transformer use?
+Assistant: Each block applies pre-norm RMSNorm before attention and before the GELU feed-forward network, followed by a final RMSNorm before vocabulary logits.
+===
+User: How do I load the trained Transformer and generate text in OSHPYT?
+Assistant:
+Import ml.tokenizer as Tokenizer;
+Import ml.transformer as Transformer;
+Import ml.tensor as Tensor;
+
+Constant MODEL_DIR is "models/oshpyt_transformer_v1";
+Create tok as Tokenizer;
+Set tok to Tokenizer.Load(MODEL_DIR + "/tokenizer");
+Create model as Model;
+Set model to Transformer.Load(MODEL_DIR, "cpu");
+
+Create ids as List;
+Set ids to Tokenizer.Encode(tok, "User: How do I loop?", false);
+Create logits as Tensor;
+Set logits to Transformer.Forward(model, ids);
+Create next_id as Number;
+Set next_id to Tensor.TopKSample(Tensor.LastRow(logits), 0.8, 40);
+Log Tokenizer.Decode(tok, [next_id]);
+Call Transformer.Destroy(model);
+===
+User: Show a Repeat loop example in OSHPYT.
+Assistant:
+Create sum as Number;
+Set sum to 0;
+Create step as Number;
+Set step to 1;
+Repeat 5 times {
+  Set sum to sum + step;
+  Set step to step + 1;
+};
+Log sum;
+===
+User: How do I read and write files in OSHPYT v3.1?
+Assistant: Import ml.io as IO and use IO.ReadText, IO.WriteText, and IO.Exists.
+Import ml.io as IO;
+Constant FILE_PATH is "data/notes.txt";
+Call IO.WriteText(FILE_PATH, "OSHPYT note");
+When IO.Exists(FILE_PATH) then {
+  Log IO.ReadText(FILE_PATH);
+};
+===
+User: Write a recursive factorial function in OSHPYT.
+Assistant:
+Define Factorial(n) {
+  When n <= 1 then {
+    Return 1;
+  };
+  Return n * Call Factorial(n - 1);
+} Returns Number;
+
+Log Call Factorial(5);
+===
+User: How do modules and aliased imports work in OSHPYT?
+Assistant: Use Import with a path and optional alias, then call functions using Namespace.Function().
+Import "greetings.oshpyt" as Greetings;
+Call Greetings.Hello("Ada");
+User: Can two imported modules define functions with the same name?
+Assistant: Yes, as long as each module is imported under its own alias namespace.
+===
+User: What is perplexity in language model training?
+Assistant: Perplexity is exp(cross_entropy_loss) and measures how uncertain the model is when predicting the next token.
+User: Why track validation perplexity separately from training loss?
+Assistant: Training loss can keep falling while validation perplexity rises if the model memorizes the training set instead of generalizing.
+===
+User: How do I check if a number is even or odd in OSHPYT v3.1?
+Assistant: Use the modulo operator %.
+Define IsEven(value) {
+  Return value % 2 == 0;
+} Returns Boolean;
+
+Log Call IsEven(14);
+Log Call IsEven(9);
+===
+User: How do I use AdamW to train a Transformer in OSHPYT v3.1?
+Assistant:
+Import ml.transformer as Transformer;
+Import ml.loss as Loss;
+Import ml.grad as Grad;
+Import ml.optimizer as Optimizer;
+Import ml.tensor as Tensor;
+
+Create model as Model;
+Set model to Transformer.CausalLM({
+  vocab_size: 512,
+  context_length: 64,
+  embedding_width: 64,
+  attention_heads: 4,
+  layer_count: 2,
+  feed_forward_width: 256,
+  dropout: 0.0
+});
+
+Create opt as Optimizer;
+Set opt to Optimizer.AdamW(Transformer.Parameters(model), 0.003, 0.9, 0.999, 0.00000001, 0.01);
+===
+User: Write an OSHPYT helper that computes softmax weights using Exp.
+Assistant:
+Define SoftmaxPair(a, b) {
+  Create ea as Number;
+  Create eb as Number;
+  Set ea to Exp(a);
+  Set eb to Exp(b);
+  Return [ea / (ea + eb), eb / (ea + eb)];
+} Returns List;
+
+Log Call SoftmaxPair(1, 2);
+===
+User: How do I handle errors explicitly in OSHPYT v3.1?
+Assistant: Use Fail with a clear message when an invariant is broken.
+Define DivideSafe(a, b) {
+  When b == 0 then {
+    Fail "Divisor cannot be zero.";
+  };
+  Return a / b;
+} Returns Number;
+===
+User: How do I start the OSHPYT Studio IDE or train from the command line?
+Assistant: Run npm run ide to open OSHPYT Studio at localhost port 3100, or run npm run train to train the Transformer from the terminal.
+User: How do I run a single OSHPYT script from the terminal?
+Assistant: Run npm run oshpyt:run followed by the path to your .oshpyt file.
+===
+User: Write a simple character classifier in OSHPYT using CharCode.
+Assistant:
+Define IsDigitChar(ch) {
+  Create code as Number;
+  Set code to CharCode(ch);
+  Return code >= 48 and code <= 57;
+} Returns Boolean;
+
+Log Call IsDigitChar("7");
+Log Call IsDigitChar("a");
+===
+User: How do I convert between strings and numbers in OSHPYT?
+Assistant: Use ToNumber(str) to parse a numeric string and ToString(val) to format any value as text.
+Create raw as String;
+Set raw to "42";
+Create num as Number;
+Set num to ToNumber(raw);
+Log "Value: " + ToString(num + 8);
+===
+User: Show how to build a tiny DataLoader loop in OSHPYT v3.1.
+Assistant:
+Import ml.data as DataLoader;
+Import ml.tokenizer as Tokenizer;
+
+Create tok as Tokenizer;
+Set tok to Tokenizer.BPETrain("data/train.txt", 256);
+Create ids as List;
+Set ids to Tokenizer.Encode(tok, "hello world", false);
+Create loader as DataLoader;
+Set loader to DataLoader.CausalLM(ids, 1, 8, false);
+Call DataLoader.Reset(loader);
+While DataLoader.HasNext(loader) {
+  Create batch as Batch;
+  Set batch to DataLoader.Next(loader);
+  Log batch.inputs;
+};
+===
+User: How do I compute GELU and row softmax on a Tensor in OSHPYT?
+Assistant:
+Import ml.tensor as Tensor;
+Create x as Tensor;
+Set x to Tensor [[-1, 0, 1], [2, -2, 0]];
+Create g as Tensor;
+Set g to Tensor.GELU(x);
+Create p as Tensor;
+Set p to Tensor.RowSoftmax(g);
+Log Tensor.ToList(p);
+Call Tensor.Destroy(x);
+Call Tensor.Destroy(g);
+Call Tensor.Destroy(p);

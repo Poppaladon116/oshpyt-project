@@ -1,0 +1,1978 @@
+import koffi from "koffi";
+
+const lib = koffi.load("./oshpyt_engine.dll");
+
+const oshpyt_init = lib.func(
+  "void oshpyt_init()"
+);
+
+const oshpyt_malloc = lib.func(
+  "float *oshpyt_malloc(int total_elements)"
+);
+
+const oshpyt_free = lib.func(
+  "void oshpyt_free(void *ptr)"
+);
+
+const oshpyt_zero = lib.func(
+  "void oshpyt_zero(float *data, int size)"
+);
+
+const oshpyt_set_point = lib.func(
+  "void oshpyt_set_point(float *data, int size, int index, float value)"
+);
+
+const oshpyt_upload = lib.func(
+  "void oshpyt_upload(float *host_ptr, float *engine_ptr, int size)"
+);
+
+const oshpyt_download = lib.func(
+  "void oshpyt_download(float *engine_ptr, float *host_ptr, int size)"
+);
+
+const oshpyt_matmul_to = lib.func(
+  "void oshpyt_matmul_to(float *A, float *B, float *C, int m, int n, int k)"
+);
+
+const oshpyt_grad_input_to = lib.func(
+  "void oshpyt_grad_input_to(float *grad_output, float *weights, float *grad_input, int m, int n, int k)"
+);
+
+const oshpyt_weight_grad_to = lib.func(
+  "void oshpyt_weight_grad_to(float *input, float *grad_output, float *grad_weights, int m, int n, int k)"
+);
+
+const launch_sgd = lib.func(
+  "void launch_sgd(float *weights, float *gradients, int size, float learning_rate)"
+);
+
+const oshpyt_relu = lib.func(
+  "void oshpyt_relu(float *data, int size)"
+);
+
+const oshpyt_relu_backward = lib.func(
+  "void oshpyt_relu_backward(float *activation, float *gradient, int size)"
+);
+
+const oshpyt_softmax = lib.func(
+  "void oshpyt_softmax(float *data, int size)"
+);
+
+export class Tensor {
+  ptr: unknown;
+  rows: number;
+  cols: number;
+  size: number;
+
+  constructor(ptr: unknown, rows: number, cols: number) {
+    if (!ptr) {
+      throw new Error(`Tensor allocation failed for ${rows}x${cols}.`);
+    }
+
+    this.ptr = ptr;
+    this.rows = rows;
+    this.cols = cols;
+    this.size = rows * cols;
+  }
+
+  static allocate(rows: number, cols: number): Tensor {
+    if (
+      !Number.isInteger(rows) ||
+      !Number.isInteger(cols) ||
+      rows <= 0 ||
+      cols <= 0
+    ) {
+      throw new Error(`Invalid tensor shape: ${rows}x${cols}.`);
+    }
+
+    const totalElements = rows * cols;
+    const ptr = oshpyt_malloc(totalElements);
+
+    return new Tensor(ptr, rows, cols);
+  }
+
+  static fromArray(
+    data: Float32Array,
+    rows: number,
+    cols: number
+  ): Tensor {
+    const expectedSize = rows * cols;
+
+    if (data.length !== expectedSize) {
+      throw new Error(
+        `Tensor source mismatch: expected ${expectedSize}, got ${data.length}.`
+      );
+    }
+
+    const tensor = Tensor.allocate(rows, cols);
+    tensor.update(data);
+
+    return tensor;
+  }
+
+  private assertAlive(): void {
+    if (!this.ptr) {
+      throw new Error("Tensor has already been destroyed.");
+    }
+  }
+
+  zero(): void {
+    this.assertAlive();
+    oshpyt_zero(this.ptr, this.size);
+  }
+
+  update(data: Float32Array): void {
+    this.assertAlive();
+
+    if (data.length !== this.size) {
+      throw new Error(
+        `Tensor upload mismatch: expected ${this.size}, got ${data.length}.`
+      );
+    }
+
+    oshpyt_upload(data, this.ptr, data.length);
+  }
+
+  setPoint(index: number, value = 1.0): void {
+    this.assertAlive();
+
+    if (
+      !Number.isInteger(index) ||
+      index < 0 ||
+      index >= this.size
+    ) {
+      throw new RangeError(
+        `Tensor index ${index} is outside 0-${this.size - 1}.`
+      );
+    }
+
+    oshpyt_set_point(this.ptr, this.size, index, value);
+  }
+
+  matmulTo(weights: Tensor, target: Tensor): void {
+    this.assertAlive();
+    weights.assertAlive();
+    target.assertAlive();
+
+    if (this.cols !== weights.rows) {
+      throw new Error(
+        `Matmul mismatch: ${this.rows}x${this.cols} cannot multiply ` +
+        `${weights.rows}x${weights.cols}.`
+      );
+    }
+
+    if (
+      target.rows !== this.rows ||
+      target.cols !== weights.cols
+    ) {
+      throw new Error(
+        `Matmul target mismatch: expected ${this.rows}x${weights.cols}, got ` +
+        `${target.rows}x${target.cols}.`
+      );
+    }
+
+    oshpyt_matmul_to(
+      this.ptr,
+      weights.ptr,
+      target.ptr,
+      this.rows,
+      weights.cols,
+      this.cols
+    );
+  }
+
+  /*
+   * Writes dW = input^T x gradOutput into this tensor.
+   */
+  backwardTo(input: Tensor, gradOutput: Tensor): void {
+    this.assertAlive();
+    input.assertAlive();
+    gradOutput.assertAlive();
+
+    if (
+      input.rows !== gradOutput.rows ||
+      this.rows !== input.cols ||
+      this.cols !== gradOutput.cols
+    ) {
+      throw new Error(
+        `Weight-gradient mismatch: input=${input.rows}x${input.cols}, ` +
+        `gradOutput=${gradOutput.rows}x${gradOutput.cols}, ` +
+        `gradWeights=${this.rows}x${this.cols}.`
+      );
+    }
+
+    oshpyt_weight_grad_to(
+      input.ptr,
+      gradOutput.ptr,
+      this.ptr,
+      input.rows,
+      gradOutput.cols,
+      input.cols
+    );
+  }
+
+  /*
+   * Writes dInput = gradOutput x weights^T into this tensor.
+   */
+  gradInputTo(weights: Tensor, gradOutput: Tensor): void {
+    this.assertAlive();
+    weights.assertAlive();
+    gradOutput.assertAlive();
+
+    if (
+      gradOutput.cols !== weights.cols ||
+      this.rows !== gradOutput.rows ||
+      this.cols !== weights.rows
+    ) {
+      throw new Error(
+        `Input-gradient mismatch: gradOutput=${gradOutput.rows}x${gradOutput.cols}, ` +
+        `weights=${weights.rows}x${weights.cols}, ` +
+        `gradInput=${this.rows}x${this.cols}.`
+      );
+    }
+
+    oshpyt_grad_input_to(
+      gradOutput.ptr,
+      weights.ptr,
+      this.ptr,
+      gradOutput.rows,
+      weights.cols,
+      weights.rows
+    );
+  }
+
+  relu(): void {
+    this.assertAlive();
+    oshpyt_relu(this.ptr, this.size);
+  }
+
+  reluBackwardFrom(activation: Tensor): void {
+    this.assertAlive();
+    activation.assertAlive();
+
+    if (this.size !== activation.size) {
+      throw new Error(
+        `Leaky-ReLU backward mismatch: gradient=${this.size}, activation=${activation.size}.`
+      );
+    }
+
+    oshpyt_relu_backward(
+      activation.ptr,
+      this.ptr,
+      this.size
+    );
+  }
+
+  softmax(): void {
+    this.assertAlive();
+    oshpyt_softmax(this.ptr, this.size);
+  }
+
+  optimizerStep(gradient: Tensor, learningRate: number): void {
+    this.assertAlive();
+    gradient.assertAlive();
+
+    if (this.size !== gradient.size) {
+      throw new Error(
+        `SGD mismatch: weights=${this.size}, gradients=${gradient.size}.`
+      );
+    }
+
+    if (!Number.isFinite(learningRate) || learningRate <= 0) {
+      throw new Error(`Invalid learning rate: ${learningRate}.`);
+    }
+
+    launch_sgd(
+      this.ptr,
+      gradient.ptr,
+      this.size,
+      learningRate
+    );
+  }
+
+  download(): Float32Array {
+    this.assertAlive();
+
+    const hostData = new Float32Array(this.size);
+
+    oshpyt_download(
+      this.ptr,
+      hostData,
+      this.size
+    );
+
+    return hostData;
+  }
+
+  destroy(): void {
+    if (this.ptr) {
+      oshpyt_free(this.ptr);
+      this.ptr = null;
+    }
+  }
+}
+
+oshpyt_init();
+
+import express from "express";
+import cors from "cors";
+import * as fs from "fs";
+import * as path from "path";
+import { OshpytTokenizer } from "./tokenizer";
+import { Tensor } from "./OshpytTensor";
+
+const app = express();
+
+app.use(cors());
+app.use(express.json({ limit: "1mb" }));
+
+const PORT = Number(process.env.PORT ?? 3000);
+const MODEL_DIR = process.env.MODEL_DIR ?? process.cwd();
+
+const SIZE = 1024;
+const LAYER_COUNT = 18;
+
+const HISTORY_OFFSET = 512;
+const CLOCK_INDEX = SIZE - 1;
+const MAX_USABLE_TOKEN_ID = 510;
+
+const GOAL_STRENGTH = 15.0;
+const HISTORY_STRENGTH = 10.0;
+const CLOCK_STRENGTH = 1.0;
+
+const MAX_GENERATION_TOKENS = 180;
+const RECENT_TOKEN_BAN_COUNT = 8;
+
+const MIN_OUTPUT_TOKENS: Record<OutputMode, number> = {
+  html: 5,
+  svg: 5,
+  render: 8,
+  animation: 12,
+};
+
+const FLOATS_PER_LAYER = SIZE * SIZE;
+const BYTES_PER_LAYER =
+  FLOATS_PER_LAYER * Float32Array.BYTES_PER_ELEMENT;
+
+type OutputMode = "html" | "svg" | "render" | "animation";
+
+const tokenizer = new OshpytTokenizer();
+const layers: Tensor[] = [];
+
+let modelReady = false;
+
+const COMPONENT_TEMPLATES: Record<string, string> = {
+  oshpyt_trigger_blue_button:
+    '<button class="osh-btn osh-blue" style="padding:10px 16px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-weight:700;cursor:pointer;">blue</button>',
+
+  oshpyt_trigger_green_button:
+    '<button class="osh-btn osh-green" style="padding:10px 16px;border:0;border-radius:8px;background:#16a34a;color:#fff;font-weight:700;cursor:pointer;">submit</button>',
+
+  oshpyt_trigger_red_button:
+    '<button class="osh-btn osh-red" style="padding:10px 16px;border:0;border-radius:8px;background:#dc2626;color:#fff;font-weight:700;cursor:pointer;">delete</button>',
+
+  oshpyt_trigger_dark_button:
+    '<button class="osh-btn osh-dark" style="padding:10px 16px;border:0;border-radius:8px;background:#111827;color:#fff;font-weight:700;cursor:pointer;">continue</button>',
+
+  oshpyt_trigger_purple_button:
+    '<button class="osh-btn osh-purple" style="padding:10px 16px;border:0;border-radius:8px;background:#7c3aed;color:#fff;font-weight:700;cursor:pointer;">launch</button>',
+
+  oshpyt_trigger_outline_button:
+    '<button class="osh-btn osh-outline" style="padding:10px 16px;border:2px solid #2563eb;border-radius:8px;background:transparent;color:#2563eb;font-weight:700;cursor:pointer;">learn more</button>',
+
+  oshpyt_trigger_icon_button:
+    '<button class="osh-icon-button" aria-label="Add" style="width:42px;height:42px;border:0;border-radius:50%;background:#111827;color:#fff;font-size:24px;cursor:pointer;">+</button>',
+
+  oshpyt_trigger_glass_card:
+    '<div class="osh-card osh-glass" style="width:220px;padding:20px;border:1px solid rgba(255,255,255,.5);border-radius:16px;background:rgba(255,255,255,.28);box-shadow:0 8px 24px rgba(0,0,0,.12);backdrop-filter:blur(8px);color:#111827;">glass card</div>',
+
+  oshpyt_trigger_dark_card:
+    '<div class="osh-card osh-dark-card" style="width:220px;padding:20px;border-radius:16px;background:#111827;color:#fff;box-shadow:0 8px 24px rgba(0,0,0,.22);">dark card</div>',
+
+  oshpyt_trigger_profile_card:
+    '<div class="osh-card osh-profile" style="width:240px;padding:20px;border:1px solid #e5e7eb;border-radius:16px;background:#fff;box-shadow:0 8px 24px rgba(0,0,0,.08);"><div style="width:48px;height:48px;border-radius:50%;background:#93c5fd;margin-bottom:10px;"></div><strong>profile</strong><div style="color:#6b7280;margin-top:4px;">designer</div></div>',
+
+  oshpyt_trigger_stat_card:
+    '<div class="osh-card osh-stat" style="width:220px;padding:20px;border-radius:16px;background:#fff;box-shadow:0 8px 24px rgba(0,0,0,.10);"><div style="color:#6b7280;">active users</div><strong style="display:block;margin-top:6px;font-size:32px;color:#111827;">1,250</strong></div>',
+
+  oshpyt_trigger_neon_alert:
+    '<div class="osh-alert osh-neon" style="width:300px;padding:14px;border:1px solid #22d3ee;border-radius:10px;background:#0f172a;color:#67e8f9;box-shadow:0 0 18px rgba(34,211,238,.55);">system error</div>',
+
+  oshpyt_trigger_danger_alert:
+    '<div class="osh-alert osh-danger" style="width:300px;padding:14px;border-radius:10px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;">unauthorized access</div>',
+
+  oshpyt_trigger_success_alert:
+    '<div class="osh-alert osh-success" style="width:300px;padding:14px;border-radius:10px;background:#f0fdf4;border:1px solid #bbf7d0;color:#166534;">saved successfully</div>',
+
+  oshpyt_trigger_warning_alert:
+    '<div class="osh-alert osh-warning" style="width:300px;padding:14px;border-radius:10px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;">check input</div>',
+
+  oshpyt_trigger_neon_terminal:
+    '<div class="osh-terminal" style="width:320px;padding:16px;border-radius:10px;background:#07120a;color:#4ade80;font-family:monospace;box-shadow:0 0 18px rgba(74,222,128,.25);">> system online</div>',
+
+  oshpyt_trigger_loading_state:
+    '<div class="osh-loading" style="display:inline-flex;gap:8px;align-items:center;padding:12px 16px;border-radius:10px;background:#f3f4f6;color:#374151;"><span style="width:14px;height:14px;border:3px solid #9ca3af;border-top-color:#2563eb;border-radius:50%;display:inline-block;"></span>loading</div>',
+
+  oshpyt_trigger_pulse_dot:
+    '<div class="osh-pulse-dot" style="width:16px;height:16px;border-radius:50%;background:#22c55e;box-shadow:0 0 0 8px rgba(34,197,94,.18);"></div>',
+
+  oshpyt_trigger_progress_bar:
+    '<div class="osh-progress" style="width:260px;height:12px;border-radius:999px;background:#e5e7eb;overflow:hidden;"><div class="osh-progress-fill" style="width:68%;height:100%;border-radius:inherit;background:#2563eb;"></div></div>',
+
+  oshpyt_trigger_user_table:
+    '<table class="osh-table" style="border-collapse:collapse;min-width:280px;font-family:Arial,sans-serif;"><tr style="background:#111827;color:#fff;"><th style="padding:10px;text-align:left;">id</th><th style="padding:10px;text-align:left;">name</th></tr><tr><td style="padding:10px;border-bottom:1px solid #e5e7eb;">01</td><td style="padding:10px;border-bottom:1px solid #e5e7eb;">Avery</td></tr></table>',
+
+  oshpyt_trigger_data_grid:
+    '<div class="osh-grid" style="display:grid;grid-template-columns:repeat(2,90px);gap:8px;"><div style="padding:14px;border-radius:8px;background:#dbeafe;">a1</div><div style="padding:14px;border-radius:8px;background:#bfdbfe;">b1</div><div style="padding:14px;border-radius:8px;background:#bfdbfe;">a2</div><div style="padding:14px;border-radius:8px;background:#dbeafe;">b2</div></div>',
+
+  oshpyt_trigger_contact_form:
+    '<form class="osh-form" style="width:280px;padding:18px;border:1px solid #e5e7eb;border-radius:12px;background:#fff;"><label for="osh-name" style="display:block;margin-bottom:6px;color:#374151;">name</label><input id="osh-name" name="name" type="text" style="box-sizing:border-box;width:100%;padding:10px;border:1px solid #d1d5db;border-radius:8px;"><button type="submit" style="margin-top:12px;padding:10px 14px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-weight:700;">submit</button></form>',
+
+  oshpyt_trigger_sidebar_layout:
+    '<div class="osh-layout" style="display:flex;width:380px;min-height:180px;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden;"><aside style="width:100px;padding:16px;background:#111827;color:#fff;">nav</aside><main style="flex:1;padding:16px;background:#f9fafb;color:#111827;">content</main></div>',
+
+  oshpyt_trigger_modern_nav:
+    '<nav class="osh-nav" style="display:flex;justify-content:space-between;align-items:center;width:380px;padding:14px 18px;border-radius:12px;background:#fff;box-shadow:0 6px 18px rgba(0,0,0,.10);"><strong>logo</strong><span style="color:#6b7280;">menu</span></nav>',
+
+  oshpyt_trigger_avatar_stack:
+    '<div class="osh-avatar-stack" style="display:flex;padding-left:10px;"><div style="width:42px;height:42px;border:3px solid #fff;border-radius:50%;background:#f59e0b;"></div><div style="width:42px;height:42px;margin-left:-12px;border:3px solid #fff;border-radius:50%;background:#3b82f6;"></div><div style="width:42px;height:42px;margin-left:-12px;border:3px solid #fff;border-radius:50%;background:#22c55e;"></div></div>',
+
+  oshpyt_trigger_chart_bars:
+    '<div class="osh-chart-bars" style="display:flex;align-items:end;gap:10px;width:230px;height:140px;padding:16px;border-radius:12px;background:#f8fafc;"><div style="width:36px;height:52px;border-radius:6px 6px 0 0;background:#60a5fa;"></div><div style="width:36px;height:110px;border-radius:6px 6px 0 0;background:#2563eb;"></div><div style="width:36px;height:78px;border-radius:6px 6px 0 0;background:#93c5fd;"></div></div>',
+
+  oshpyt_trigger_gold_header:
+    '<h1 class="osh-gold-header" style="margin:0;font-family:Georgia,serif;font-size:42px;color:#b8860b;text-shadow:0 2px 8px rgba(184,134,11,.25);">premier</h1>',
+
+  oshpyt_trigger_typography_hero:
+    '<div style="max-width:480px;padding:20px;background:#0f172a;border-radius:16px;"><h1 class="osh-hero-text" style="margin:0;color:#fff;font-size:42px;line-height:1.05;font-family:Arial,sans-serif;">elegant design</h1></div>',
+
+  oshpyt_trigger_floating_action:
+    '<button class="osh-floating-action" aria-label="Add" style="width:56px;height:56px;border:0;border-radius:50%;background:#2563eb;color:#fff;font-size:30px;box-shadow:0 8px 18px rgba(37,99,235,.35);cursor:pointer;">+</button>',
+
+  oshpyt_trigger_star_svg:
+    '<svg class="osh-star" width="120" height="120" viewBox="0 0 24 24" fill="#fbbf24" stroke="#b45309" stroke-width="1.2"><polygon points="12,2 15,8 22,9 17,14 18,21 12,17 6,21 7,14 2,9 9,8"></polygon></svg>',
+
+  oshpyt_trigger_ovoid_head:
+    '<div class="osh-ovoid-head" style="width:160px;height:210px;display:block;border-radius:50% 50% 46% 46% / 43% 43% 57% 57%;background:linear-gradient(135deg,#f3c59a 0%,#b96e48 100%);box-shadow:inset 18px 12px 28px rgba(255,255,255,.25),inset -18px -16px 28px rgba(0,0,0,.25),0 12px 24px rgba(0,0,0,.22);"></div>',
+
+  oshpyt_trigger_3d_sphere:
+    '<div class="osh-sphere" style="width:160px;height:160px;border-radius:50%;background:radial-gradient(circle at 32% 28%,#fff 0%,#93c5fd 20%,#2563eb 55%,#172554 100%);box-shadow:inset -18px -20px 30px rgba(0,0,0,.35),0 16px 26px rgba(0,0,0,.22);"></div>',
+
+  oshpyt_trigger_draw_square:
+    '<div class="osh-square" style="width:150px;height:150px;border:5px solid #2563eb;background:#dbeafe;box-shadow:10px 10px 0 #93c5fd;"></div>',
+
+  oshpyt_trigger_dither_art:
+    '<pre class="osh-dither-art" style="display:inline-block;margin:0;padding:14px;border-radius:10px;background:#111827;color:#f9fafb;font:14px/1.1 monospace;">░░▒▒▓▓▒▒░░\n░▒▓████▓▒░\n▒▓██░░██▓▒\n░▒▓████▓▒░\n░░▒▒▓▓▒▒░░</pre>',
+
+  oshpyt_trigger_shade_gradient:
+    '<div class="osh-shade-gradient" style="width:300px;height:130px;border-radius:14px;background:linear-gradient(135deg,#111827 0%,#4f46e5 48%,#a78bfa 100%);box-shadow:0 10px 24px rgba(79,70,229,.28);"></div>',
+
+  oshpyt_trigger_anim_pulse:
+  '<style>@keyframes oshPulse{0%,100%{transform:scale(1);box-shadow:0 0 0 0 rgba(37,99,235,.55)}50%{transform:scale(1.16);box-shadow:0 0 0 24px rgba(37,99,235,0)}}</style><div style="width:80px;height:80px;border-radius:50%;background:#2563eb;animation:oshPulse 1.2s ease-in-out infinite;"></div>',
+
+oshpyt_trigger_anim_left:
+  '<style>@keyframes oshLeft{0%,100%{transform:translateX(80px)}50%{transform:translateX(0)}}</style><div style="width:180px;padding:16px;box-sizing:border-box;border-radius:10px;background:#2563eb;color:#fff;animation:oshLeft 1.2s ease-in-out infinite;">moves left</div>',
+
+oshpyt_trigger_anim_right:
+  '<style>@keyframes oshRight{0%,100%{transform:translateX(0)}50%{transform:translateX(80px)}}</style><div style="width:180px;padding:16px;box-sizing:border-box;border-radius:10px;background:#2563eb;color:#fff;animation:oshRight 1.2s ease-in-out infinite;">moves right</div>',
+
+oshpyt_trigger_anim_down:
+  '<style>@keyframes oshDown{0%,100%{transform:translateY(0)}50%{transform:translateY(55px)}}</style><div style="width:180px;padding:16px;box-sizing:border-box;border-radius:10px;background:#2563eb;color:#fff;animation:oshDown 1.2s ease-in-out infinite;">moves down</div>',
+
+oshpyt_trigger_anim_grow:
+  '<style>@keyframes oshGrow{0%,100%{transform:scale(1)}50%{transform:scale(1.28)}}</style><div style="width:130px;padding:22px;box-sizing:border-box;border-radius:10px;background:#16a34a;color:#fff;animation:oshGrow 1.2s ease-in-out infinite;transform-origin:center;">grows</div>',
+
+oshpyt_trigger_anim_slide:
+  '<style>@keyframes oshSlide{0%{transform:translateX(-90px);opacity:.2}45%,75%{transform:translateX(30px);opacity:1}100%{transform:translateX(220px);opacity:.2}}</style><div style="width:200px;padding:16px;box-sizing:border-box;border-radius:10px;background:#7c3aed;color:#fff;animation:oshSlide 1.8s ease-in-out infinite;">slides</div>',
+
+oshpyt_trigger_anim_rotate:
+  '<style>@keyframes oshRotate{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}</style><div style="width:110px;height:110px;padding-top:42px;box-sizing:border-box;border-radius:16px;background:#dc2626;color:#fff;text-align:center;animation:oshRotate 1.8s linear infinite;">rotate</div>',
+};
+
+function destroyAll(tensors: Tensor[]): void {
+  for (const tensor of tensors) {
+    tensor.destroy();
+  }
+}
+
+function validateTokenId(
+  tokenId: number,
+  label: string
+): void {
+  if (
+    !Number.isInteger(tokenId) ||
+    tokenId < 1 ||
+    tokenId > MAX_USABLE_TOKEN_ID
+  ) {
+    throw new Error(
+      `${label} has invalid ID ${tokenId}. ` +
+      `Allowed IDs are 1-${MAX_USABLE_TOKEN_ID}.`
+    );
+  }
+}
+
+function getModeFromTrigger(trigger: string): OutputMode {
+  if (trigger.includes("_anim_")) {
+    return "animation";
+  }
+
+  if (trigger.includes("_svg")) {
+    return "svg";
+  }
+
+  if (
+    trigger.includes("_draw_") ||
+    trigger.includes("_dither_") ||
+    trigger.includes("_shade_") ||
+    trigger.includes("_ovoid_head") ||
+    trigger.includes("_sphere")
+  ) {
+    return "render";
+  }
+
+  return "html";
+}
+
+function getModeToken(mode: OutputMode): string {
+  switch (mode) {
+    case "animation":
+      return "frame_1";
+    case "render":
+      return "render";
+    case "svg":
+      return "svg";
+    default:
+      return "html";
+  }
+}
+
+function getTokenId(token: string): number {
+  const tokenId = tokenizer.vocab.get(token);
+
+  if (tokenId == null) {
+    throw new Error(`Required token "${token}" is absent from vocab.json.`);
+  }
+
+  validateTokenId(tokenId, `Token "${token}"`);
+
+  return tokenId;
+}
+
+function loadModel(): void {
+  tokenizer.loadVocab();
+
+  if (tokenizer.vocab.size > MAX_USABLE_TOKEN_ID + 1) {
+    throw new Error(
+      `Vocabulary has ${tokenizer.vocab.size} entries; maximum is ` +
+      `${MAX_USABLE_TOKEN_ID + 1}.`
+    );
+  }
+
+  for (const requiredToken of [
+    "html",
+    "svg",
+    "render",
+    "frame_1",
+    "component_end"
+  ]) {
+    getTokenId(requiredToken);
+  }
+
+  const metadataPath = path.join(
+    MODEL_DIR,
+    "model_meta.json"
+  );
+
+  if (fs.existsSync(metadataPath)) {
+    const metadata = JSON.parse(
+      fs.readFileSync(metadataPath, "utf-8")
+    );
+
+    if (
+      metadata.size !== SIZE ||
+      metadata.layerCount !== LAYER_COUNT
+    ) {
+      throw new Error(
+        "model_meta.json does not match server configuration."
+      );
+    }
+
+    if (metadata.vocabularySize !== tokenizer.vocab.size) {
+      throw new Error(
+        `Vocabulary mismatch: model expects ${metadata.vocabularySize}; ` +
+        `vocab.json has ${tokenizer.vocab.size}.`
+      );
+    }
+  }
+
+  console.log(
+    `OSHPYT: Loading ${LAYER_COUNT} model layers from ${MODEL_DIR}...`
+  );
+
+  for (
+    let layerNumber = 1;
+    layerNumber <= LAYER_COUNT;
+    layerNumber++
+  ) {
+    const filePath = path.join(
+      MODEL_DIR,
+      `model_l${layerNumber}.bin`
+    );
+
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`Missing model file: ${filePath}`);
+    }
+
+    const file = fs.readFileSync(filePath);
+
+    if (file.byteLength !== BYTES_PER_LAYER) {
+      throw new Error(
+        `${filePath} has ${file.byteLength} bytes; expected ` +
+        `${BYTES_PER_LAYER}.`
+      );
+    }
+
+    const values = new Float32Array(
+      file.buffer,
+      file.byteOffset,
+      FLOATS_PER_LAYER
+    );
+
+    layers.push(
+      Tensor.fromArray(values, SIZE, SIZE)
+    );
+  }
+
+  modelReady = true;
+
+  console.log(
+    `OSHPYT: Model ready. ${layers.length} layers loaded; ` +
+    `vocabulary size ${tokenizer.vocab.size}.`
+  );
+}
+
+function createInput(
+  goalToken: number,
+  previousToken: number,
+  position: number,
+  totalSteps: number
+): Float32Array {
+  validateTokenId(goalToken, "Goal token");
+  validateTokenId(previousToken, "Previous token");
+
+  const input = new Float32Array(SIZE);
+
+  input[goalToken] = GOAL_STRENGTH;
+  input[HISTORY_OFFSET + previousToken] = HISTORY_STRENGTH;
+  input[CLOCK_INDEX] =
+    CLOCK_STRENGTH * position / Math.max(totalSteps, 1);
+
+  return input;
+}
+
+function getTriggerFromText(text: string): number | undefined {
+  const normalized = text.toLowerCase().trim();
+
+  if (normalized.startsWith("oshpyt_trigger_")) {
+    const directId = tokenizer.vocab.get(normalized);
+
+    if (
+      directId != null &&
+      directId >= 1 &&
+      directId <= MAX_USABLE_TOKEN_ID
+    ) {
+      return directId;
+    }
+  }
+
+  let bestMatch:
+    | { tokenId: number; phrase: string }
+    | undefined;
+
+  for (const [token, tokenId] of tokenizer.vocab.entries()) {
+    if (
+      !token.startsWith("oshpyt_trigger_") ||
+      tokenId < 1 ||
+      tokenId > MAX_USABLE_TOKEN_ID
+    ) {
+      continue;
+    }
+
+    const phrase = token
+      .replace(/^oshpyt_trigger_/, "")
+      .replace(/_/g, " ")
+      .trim();
+
+    if (
+      phrase.length > 0 &&
+      normalized.includes(phrase) &&
+      (!bestMatch || phrase.length > bestMatch.phrase.length)
+    ) {
+      bestMatch = { tokenId, phrase };
+    }
+  }
+
+  return bestMatch?.tokenId;
+}
+
+function getPermanentForbiddenIds(
+  mode: OutputMode
+): Set<number> {
+  const forbidden = new Set<number>([0]);
+
+  for (const [token, tokenId] of tokenizer.vocab.entries()) {
+    if (token.startsWith("oshpyt_trigger_")) {
+      forbidden.add(tokenId);
+    }
+  }
+
+  /*
+   * UI and SVG output must not begin generating binary map data.
+   * Binary map and animation modes explicitly permit 0 and 1.
+   */
+  if (mode === "html" || mode === "svg") {
+    const zeroId = tokenizer.vocab.get("0");
+    const oneId = tokenizer.vocab.get("1");
+
+    if (zeroId != null) forbidden.add(zeroId);
+    if (oneId != null) forbidden.add(oneId);
+  }
+
+  return forbidden;
+}
+
+function chooseBestToken(
+  probabilities: Float32Array,
+  forbidden: ReadonlySet<number>
+): number | undefined {
+  const upperBound = Math.min(
+    probabilities.length,
+    tokenizer.vocab.size,
+    MAX_USABLE_TOKEN_ID + 1
+  );
+
+  let bestId: number | undefined;
+  let bestScore = -Infinity;
+
+  for (let tokenId = 1; tokenId < upperBound; tokenId++) {
+    if (forbidden.has(tokenId)) {
+      continue;
+    }
+
+    const score = probabilities[tokenId];
+
+    if (Number.isFinite(score) && score > bestScore) {
+      bestScore = score;
+      bestId = tokenId;
+    }
+  }
+
+  return bestId;
+}
+
+function getTopCandidates(
+  probabilities: Float32Array,
+  forbidden: ReadonlySet<number>,
+  count = 5
+): Array<{
+  token: string;
+  tokenId: number;
+  probability: number;
+}> {
+  const values: Array<{
+    token: string;
+    tokenId: number;
+    probability: number;
+  }> = [];
+
+  const upperBound = Math.min(
+    probabilities.length,
+    tokenizer.vocab.size,
+    MAX_USABLE_TOKEN_ID + 1
+  );
+
+  for (let tokenId = 1; tokenId < upperBound; tokenId++) {
+    if (forbidden.has(tokenId)) {
+      continue;
+    }
+
+    const probability = probabilities[tokenId];
+
+    if (!Number.isFinite(probability)) {
+      continue;
+    }
+
+    values.push({
+      token: tokenizer.decode([tokenId]),
+      tokenId,
+      probability,
+    });
+  }
+
+  values.sort((left, right) =>
+    right.probability - left.probability
+  );
+
+  return values.slice(0, count);
+}
+
+function normalizeOutput(tokens: string[]): string {
+  let output = tokens.join(" ");
+
+  output = output.replace(/<\s+\/\s+/g, "</");
+  output = output.replace(/<\s+/g, "<");
+  output = output.replace(/\s+>/g, ">");
+  output = output.replace(/\s+"/g, '"');
+  output = output.replace(/"\s+/g, '" ');
+  output = output.replace(/\s+;/g, ";");
+  output = output.replace(/\s+:/g, ":");
+  output = output.replace(/:\s+/g, ": ");
+  output = output.replace(/\s+/g, " ");
+
+  return output.trim();
+}
+
+function generate(
+  goalToken: number
+): {
+  reply: string;
+  mode: OutputMode;
+  stoppedAt: string;
+  tokensGenerated: number;
+} {
+  validateTokenId(goalToken, "Goal token");
+
+  const trigger = tokenizer.decode([goalToken])
+    .toLowerCase()
+    .trim();
+
+  const mode = getModeFromTrigger(trigger);
+  const modeToken = getModeToken(mode);
+  const modeId = getTokenId(modeToken);
+  const endTokenId = getTokenId("component_end");
+
+  /*
+   * The first model prediction was trained as:
+   * trigger -> mode.
+   *
+   * We add the known mode deterministically rather than asking the model
+   * to rediscover it. The next prediction then begins actual component data.
+   */
+  const history = [goalToken, modeId];
+  const outputTokens = [modeToken];
+
+  let stoppedAt = "max_tokens";
+
+  for (
+    let outputStep = 1;
+    outputStep <= MAX_GENERATION_TOKENS;
+    outputStep++
+  ) {
+    const allocated: Tensor[] = [];
+
+    try {
+      const previousToken = history[history.length - 1];
+
+      const input = Tensor.allocate(1, SIZE);
+      allocated.push(input);
+
+      input.update(
+        createInput(
+          goalToken,
+          previousToken,
+          outputStep + 1,
+          MAX_GENERATION_TOKENS + 1
+        )
+      );
+
+      let activation = input;
+
+      for (
+        let layerIndex = 0;
+        layerIndex < LAYER_COUNT;
+        layerIndex++
+      ) {
+        const next = Tensor.allocate(1, SIZE);
+        allocated.push(next);
+
+        activation.matmulTo(layers[layerIndex], next);
+
+        if (layerIndex < LAYER_COUNT - 1) {
+          next.relu();
+        }
+
+        activation = next;
+      }
+
+      activation.softmax();
+
+      const probabilities = activation.download();
+
+      const forbidden = getPermanentForbiddenIds(mode);
+
+      for (const recentId of history.slice(-RECENT_TOKEN_BAN_COUNT)) {
+        forbidden.add(recentId);
+      }
+
+      /*
+       * Do not terminate before enough content exists for the output mode.
+       */
+      if (outputTokens.length < MIN_OUTPUT_TOKENS[mode]) {
+        forbidden.add(endTokenId);
+      } else {
+        forbidden.delete(endTokenId);
+      }
+
+      /*
+       * The mode is already supplied by the server; do not emit it again.
+       */
+      forbidden.add(modeId);
+
+      const top = getTopCandidates(probabilities, forbidden);
+
+      const nextId = chooseBestToken(probabilities, forbidden);
+
+      if (nextId == null) {
+        stoppedAt = "no_valid_token";
+        break;
+      }
+
+      const nextToken = tokenizer.decode([nextId])
+        .toLowerCase()
+        .trim();
+
+      console.log(
+        `Step ${outputStep}: ${nextToken} ` +
+        `(${probabilities[nextId].toFixed(6)})`
+      );
+
+      if (top.length > 0) {
+        console.table(top);
+      }
+
+      if (nextId === endTokenId || nextToken === "component_end") {
+        stoppedAt = "component_end";
+        break;
+      }
+
+      history.push(nextId);
+      outputTokens.push(nextToken);
+    } finally {
+      destroyAll(allocated);
+    }
+  }
+
+  return {
+    reply: normalizeOutput(outputTokens),
+    mode,
+    stoppedAt,
+    tokensGenerated: outputTokens.length,
+  };
+}
+
+app.get("/health", (_request, response) => {
+  return response.status(modelReady ? 200 : 503).json({
+    ready: modelReady,
+    layersLoaded: layers.length,
+    expectedLayers: LAYER_COUNT,
+    vocabularySize: tokenizer.vocab.size,
+    width: SIZE,
+  });
+});
+
+app.get("/triggers", (_request, response) => {
+  const triggers = Array.from(tokenizer.vocab.entries())
+    .filter(
+      ([token, tokenId]) =>
+        token.startsWith("oshpyt_trigger_") &&
+        tokenId >= 1 &&
+        tokenId <= MAX_USABLE_TOKEN_ID
+    )
+    .map(([trigger, tokenId]) => ({
+      trigger,
+      tokenId,
+      phrase: trigger
+        .replace(/^oshpyt_trigger_/, "")
+        .replace(/_/g, " "),
+      mode: getModeFromTrigger(trigger),
+    }))
+    .sort((left, right) =>
+      left.trigger.localeCompare(right.trigger)
+    );
+
+  return response.json({
+    count: triggers.length,
+    triggers,
+  });
+});
+
+app.post("/chat", (request, response) => {
+  const text = request.body?.text;
+
+  if (typeof text !== "string" || text.trim().length === 0) {
+    return response.status(400).json({
+      error: 'Send JSON: { "text": "blue button" }',
+    });
+  }
+
+  if (!modelReady) {
+    return response.status(503).json({
+      error: "Model is not ready.",
+    });
+  }
+
+  const goalToken = getTriggerFromText(text);
+
+  if (goalToken == null) {
+    return response.status(404).json({
+      error: "Unknown intent.",
+      hint: "Use GET /triggers to list supported intents.",
+    });
+  }
+  const trigger = tokenizer.decode([goalToken])
+    .toLowerCase()
+    .trim();
+
+  const template = COMPONENT_TEMPLATES[trigger];
+
+  if (template != null) {
+  console.log(
+    `Template response: ${trigger} (${getModeFromTrigger(trigger)})`
+  );
+
+  return response.json({
+    reply: template,
+    mode: getModeFromTrigger(trigger),
+    stoppedAt: "template",
+    tokensGenerated: 0,
+    trigger,
+  });
+}
+  try {
+    console.log("\n--- OSHPYT GENERATION START ---");
+    console.log(`Input: ${text}`);
+    console.log(
+      `Trigger: ${tokenizer.decode([goalToken])} (${goalToken})`
+    );
+
+    const result = generate(goalToken);
+
+    console.log(`Stopped at: ${result.stoppedAt}`);
+    console.log("--- OSHPYT GENERATION END ---\n");
+
+    return response.json({
+      reply: result.reply,
+      mode: result.mode,
+      stoppedAt: result.stoppedAt,
+      tokensGenerated: result.tokensGenerated,
+      trigger: tokenizer.decode([goalToken]),
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : String(error);
+
+    console.error("Generation error:", message);
+
+    return response.status(500).json({
+      error: "Generation failed.",
+      detail: message,
+    });
+  }
+});
+
+function shutdown(): void {
+  console.log("\nOSHPYT: Releasing native tensor memory.");
+  destroyAll(layers);
+  process.exit(0);
+}
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+
+try {
+  loadModel();
+
+  app.listen(PORT, () => {
+    console.log(
+      `OSHPYT API listening on http://localhost:${PORT}`
+    );
+  });
+} catch (error) {
+  const message =
+    error instanceof Error ? error.message : String(error);
+
+  console.error("FATAL SERVER ERROR:", message);
+  destroyAll(layers);
+  process.exitCode = 1;
+}
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <omp.h>
+
+extern "C" {
+__declspec(dllexport) void oshpyt_add(float* A, float* B, int size) {
+    #pragma omp parallel for
+    for(int i = 0; i < size; i++) A[i] += B[i];
+}
+    
+__declspec(dllexport)
+void oshpyt_init() {
+    printf("OSHPYT: CPU Engine v2.1 Active.\n");
+}
+
+__declspec(dllexport)
+float* oshpyt_malloc(int total_elements) {
+    if (total_elements <= 0) {
+        return nullptr;
+    }
+
+    return static_cast<float*>(
+        malloc(static_cast<size_t>(total_elements) * sizeof(float))
+    );
+}
+
+__declspec(dllexport)
+void oshpyt_free(void* ptr) {
+    if (ptr != nullptr) {
+        free(ptr);
+    }
+}
+
+__declspec(dllexport)
+void oshpyt_zero(float* data, int size) {
+    if (data != nullptr && size > 0) {
+        memset(
+            data,
+            0,
+            static_cast<size_t>(size) * sizeof(float)
+        );
+    }
+}
+
+__declspec(dllexport)
+void oshpyt_set_point(
+    float* data,
+    int size,
+    int index,
+    float value
+) {
+    if (data != nullptr && index >= 0 && index < size) {
+        data[index] = value;
+    }
+}
+
+__declspec(dllexport)
+void oshpyt_upload(
+    const float* host_ptr,
+    float* engine_ptr,
+    int size
+) {
+    if (host_ptr != nullptr && engine_ptr != nullptr && size > 0) {
+        memcpy(
+            engine_ptr,
+            host_ptr,
+            static_cast<size_t>(size) * sizeof(float)
+        );
+    }
+}
+
+__declspec(dllexport)
+void oshpyt_download(
+    const float* engine_ptr,
+    float* host_ptr,
+    int size
+) {
+    if (engine_ptr != nullptr && host_ptr != nullptr && size > 0) {
+        memcpy(
+            host_ptr,
+            engine_ptr,
+            static_cast<size_t>(size) * sizeof(float)
+        );
+    }
+}
+
+/*
+ * C[m, n] = A[m, k] x B[k, n]
+ */
+__declspec(dllexport)
+void oshpyt_matmul_to(
+    const float* A,
+    const float* B,
+    float* C,
+    int m,
+    int n,
+    int k
+) {
+    if (
+        A == nullptr ||
+        B == nullptr ||
+        C == nullptr ||
+        m <= 0 ||
+        n <= 0 ||
+        k <= 0
+    ) {
+        return;
+    }
+
+    #pragma omp parallel for
+    for (int row = 0; row < m; row++) {
+        for (int col = 0; col < n; col++) {
+            float sum = 0.0f;
+
+            for (int inner = 0; inner < k; inner++) {
+                sum += A[row * k + inner] * B[inner * n + col];
+            }
+
+            C[row * n + col] = sum;
+        }
+    }
+}
+
+/*
+ * gradInput[m, k] = gradOutput[m, n] x weights[k, n]^T
+ */
+__declspec(dllexport)
+void oshpyt_grad_input_to(
+    const float* grad_output,
+    const float* weights,
+    float* grad_input,
+    int m,
+    int n,
+    int k
+) {
+    if (
+        grad_output == nullptr ||
+        weights == nullptr ||
+        grad_input == nullptr ||
+        m <= 0 ||
+        n <= 0 ||
+        k <= 0
+    ) {
+        return;
+    }
+
+    #pragma omp parallel for
+    for (int row = 0; row < m; row++) {
+        for (int input_col = 0; input_col < k; input_col++) {
+            float sum = 0.0f;
+
+            for (int output_col = 0; output_col < n; output_col++) {
+                sum +=
+                    grad_output[row * n + output_col] *
+                    weights[input_col * n + output_col];
+            }
+
+            grad_input[row * k + input_col] = sum;
+        }
+    }
+}
+
+/*
+ * gradWeights[k, n] = input[m, k]^T x gradOutput[m, n]
+ */
+__declspec(dllexport)
+void oshpyt_weight_grad_to(
+    const float* input,
+    const float* grad_output,
+    float* grad_weights,
+    int m,
+    int n,
+    int k
+) {
+    if (
+        input == nullptr ||
+        grad_output == nullptr ||
+        grad_weights == nullptr ||
+        m <= 0 ||
+        n <= 0 ||
+        k <= 0
+    ) {
+        return;
+    }
+
+    #pragma omp parallel for
+    for (int input_col = 0; input_col < k; input_col++) {
+        for (int output_col = 0; output_col < n; output_col++) {
+            float sum = 0.0f;
+
+            for (int row = 0; row < m; row++) {
+                sum +=
+                    input[row * k + input_col] *
+                    grad_output[row * n + output_col];
+            }
+
+            grad_weights[input_col * n + output_col] = sum;
+        }
+    }
+}
+
+__declspec(dllexport)
+void launch_sgd(
+    float* weights,
+    const float* gradients,
+    int size,
+    float learning_rate
+) {
+    if (
+        weights == nullptr ||
+        gradients == nullptr ||
+        size <= 0 ||
+        !isfinite(learning_rate)
+    ) {
+        return;
+    }
+
+    #pragma omp parallel for
+    for (int index = 0; index < size; index++) {
+        weights[index] -= learning_rate * gradients[index];
+    }
+}
+
+/*
+ * Leaky ReLU:
+ * output = input              when input > 0
+ * output = 0.01 * input       when input <= 0
+ */
+__declspec(dllexport)
+void oshpyt_relu(float* data, int size) {
+    if (data == nullptr || size <= 0) {
+        return;
+    }
+
+    constexpr float NEGATIVE_SLOPE = 0.01f;
+
+    #pragma omp parallel for
+    for (int index = 0; index < size; index++) {
+        if (data[index] <= 0.0f) {
+            data[index] *= NEGATIVE_SLOPE;
+        }
+    }
+}
+
+/*
+ * In-place gradient update for Leaky ReLU.
+ *
+ * activation must contain the forward output AFTER oshpyt_relu().
+ * For output > 0: derivative is 1.0
+ * For output <= 0: derivative is 0.01
+ */
+extern "C" __declspec(dllexport)
+void oshpyt_relu_backward(
+    float* pre_activation,
+    float* gradient,
+    int size
+) {
+    for (int i = 0; i < size; ++i) {
+        if (pre_activation[i] <= 0.0f) {
+            gradient[i] = 0.0f;
+        }
+    }
+}
+
+    constexpr float NEGATIVE_SLOPE = 0.01f;
+
+    #pragma omp parallel for
+    for (int index = 0; index < size; index++) {
+        gradient[index] *=
+            activation[index] > 0.0f ? 1.0f : NEGATIVE_SLOPE;
+    }
+}
+
+__declspec(dllexport)
+void oshpyt_softmax(float* data, int size) {
+    if (data == nullptr || size <= 0) {
+        return;
+    }
+
+    float max_value = data[0];
+
+    for (int index = 1; index < size; index++) {
+        if (data[index] > max_value) {
+            max_value = data[index];
+        }
+    }
+
+    float sum = 0.0f;
+
+    for (int index = 0; index < size; index++) {
+        data[index] = expf(data[index] - max_value);
+        sum += data[index];
+    }
+
+    if (!isfinite(sum) || sum <= 0.0f) {
+        const float uniform_probability =
+            1.0f / static_cast<float>(size);
+
+        for (int index = 0; index < size; index++) {
+            data[index] = uniform_probability;
+        }
+
+        return;
+    }
+
+    for (int index = 0; index < size; index++) {
+        data[index] /= sum;
+    }
+}
+
+}
+
+import * as fs from "fs";
+import * as path from "path";
+import { OshpytTokenizer } from "./tokenizer";
+import { Tensor } from "./OshpytTensor";
+
+const SIZE = 1024;
+const LAYER_COUNT = 18;
+
+const GOAL_LOBE_SIZE = 512;
+const HISTORY_OFFSET = 512;
+const CLOCK_INDEX = SIZE - 1;
+const MAX_USABLE_TOKEN_ID = 510;
+
+const GOAL_STRENGTH = 15.0;
+const HISTORY_STRENGTH = 10.0;
+const CLOCK_STRENGTH = 1.0;
+
+const LEARNING_RATE = 0.00005;
+const EPOCHS = 100;
+
+const MODEL_DIR = process.env.MODEL_DIR ?? process.cwd();
+const DATA_PATH = path.join(process.cwd(), "data.txt");
+
+type OutputMode = "html" | "svg" | "render" | "animation";
+
+interface TrainingExample {
+  trigger: string;
+  mode: OutputMode;
+  tokens: number[];
+}
+
+function destroyAll(tensors: Tensor[]): void {
+  for (const tensor of tensors) {
+    tensor.destroy();
+  }
+}
+
+function validateTokenId(
+  tokenId: number,
+  label: string
+): void {
+  if (
+    !Number.isInteger(tokenId) ||
+    tokenId < 1 ||
+    tokenId > MAX_USABLE_TOKEN_ID
+  ) {
+    throw new Error(
+      `${label} has invalid ID ${tokenId}. ` +
+      `Usable IDs are 1-${MAX_USABLE_TOKEN_ID}.`
+    );
+  }
+}
+
+function getModeFromTrigger(trigger: string): OutputMode {
+  if (trigger.includes("_anim_")) {
+    return "animation";
+  }
+
+  if (trigger.includes("_svg")) {
+    return "svg";
+  }
+
+  if (
+    trigger.includes("_draw_") ||
+    trigger.includes("_dither_") ||
+    trigger.includes("_shade_") ||
+    trigger.includes("_head") ||
+    trigger.includes("_sphere")
+  ) {
+    return "render";
+  }
+
+  return "html";
+}
+
+function getModeToken(mode: OutputMode): string {
+  switch (mode) {
+    case "animation":
+      return "frame_1";
+    case "render":
+      return "render";
+    case "svg":
+      return "svg";
+    default:
+      return "html";
+  }
+}
+
+function parseTrainingExamples(
+  rawData: string,
+  tokenizer: OshpytTokenizer
+): TrainingExample[] {
+  const chunks = rawData
+    .toLowerCase()
+    .split("component_end")
+    .map((chunk) => chunk.trim())
+    .filter((chunk) => chunk.length > 0);
+
+  if (chunks.length < 2) {
+    throw new Error(
+      `Expected multiple records separated by component_end; found ${chunks.length}.`
+    );
+  }
+
+  const examples: TrainingExample[] = [];
+
+  for (const chunk of chunks) {
+    const rawTokens = tokenizer.encode(chunk);
+
+    if (rawTokens.length < 2) {
+      continue;
+    }
+
+    const triggerText = tokenizer.decode([rawTokens[0]])
+      .toLowerCase()
+      .trim();
+
+    if (!triggerText.startsWith("oshpyt_trigger_")) {
+      throw new Error(
+        `Every record must begin with oshpyt_trigger_*. Found: "${triggerText}".`
+      );
+    }
+
+    const mode = getModeFromTrigger(triggerText);
+    const modeId = tokenizer.vocab.get(getModeToken(mode));
+
+    if (modeId == null) {
+      throw new Error(
+        `Missing required mode token "${getModeToken(mode)}" in vocabulary.`
+      );
+    }
+
+    /*
+     * Sequence format:
+     * trigger -> mode -> actual output tokens -> component_end
+     *
+     * We deliberately insert mode after the trigger, even if the record
+     * already starts with html/render/frame_1/etc. This creates a consistent,
+     * unambiguous first prediction for every output family.
+     */
+    const tokens = [
+      rawTokens[0],
+      modeId,
+      ...rawTokens.slice(1),
+      tokenizer.vocab.get("component_end"),
+    ].filter((id): id is number => id != null);
+
+    if (tokens.length < 4) {
+      continue;
+    }
+
+    for (const tokenId of tokens) {
+      validateTokenId(tokenId, "Training token");
+    }
+
+    examples.push({
+      trigger: triggerText,
+      mode,
+      tokens,
+    });
+  }
+
+  if (examples.length < 2) {
+    throw new Error("No usable training examples were parsed.");
+  }
+
+  return examples;
+}
+
+function createInput(
+  goalToken: number,
+  previousToken: number,
+  position: number,
+  totalSteps: number
+): Float32Array {
+  validateTokenId(goalToken, "Goal token");
+  validateTokenId(previousToken, "Previous token");
+
+  const input = new Float32Array(SIZE);
+
+  input[goalToken] = GOAL_STRENGTH;
+  input[HISTORY_OFFSET + previousToken] = HISTORY_STRENGTH;
+  input[CLOCK_INDEX] =
+    CLOCK_STRENGTH * position / Math.max(totalSteps, 1);
+
+  return input;
+}
+
+function getTargetWeight(
+  tokenText: string,
+  position: number
+): number {
+  /*
+   * The first output token and termination token are structurally important.
+   * Binary 0/1 values occur many times in render examples, so they should
+   * not outweigh all HTML/structure classes.
+   */
+  if (position === 1) {
+    return 4.0;
+  }
+
+  if (
+    tokenText === "html" ||
+    tokenText === "svg" ||
+    tokenText === "render" ||
+    tokenText === "animation" ||
+    tokenText === "frame_1" ||
+    tokenText === "component_end"
+  ) {
+    return 3.0;
+  }
+
+  if (tokenText === "0" || tokenText === "1") {
+    return 0.35;
+  }
+
+  return 1.0;
+}
+
+function createGradient(
+  probabilities: Float32Array,
+  targetToken: number,
+  targetWeight: number
+): Float32Array {
+  const gradient = new Float32Array(probabilities.length);
+
+  for (let index = 0; index < probabilities.length; index++) {
+    gradient[index] = probabilities[index] * targetWeight;
+  }
+
+  gradient[targetToken] -= targetWeight;
+
+  return gradient;
+}
+
+function initializeWeights(weights: Tensor[]): void {
+  const limit = Math.sqrt(6.0 / SIZE);
+
+  for (const weight of weights) {
+    const values = new Float32Array(weight.size);
+
+    for (let index = 0; index < values.length; index++) {
+      values[index] = (Math.random() * 2.0 - 1.0) * limit;
+    }
+
+    weight.update(values);
+  }
+}
+
+function saveModel(
+  weights: Tensor[],
+  epoch: number,
+  tokenizer: OshpytTokenizer
+): void {
+  for (let layer = 0; layer < weights.length; layer++) {
+    const values = weights[layer].download();
+
+    const filePath = path.join(
+      MODEL_DIR,
+      `model_l${layer + 1}.bin`
+    );
+
+    fs.writeFileSync(
+      filePath,
+      Buffer.from(
+        values.buffer,
+        values.byteOffset,
+        values.byteLength
+      )
+    );
+  }
+
+  fs.writeFileSync(
+    path.join(MODEL_DIR, "model_meta.json"),
+    JSON.stringify(
+      {
+        epoch,
+        layerCount: LAYER_COUNT,
+        size: SIZE,
+        vocabularySize: tokenizer.vocab.size,
+        format: "trigger_mode_previous_token_v1"
+      },
+      null,
+      2
+    )
+  );
+}
+
+function getArgMax(
+  values: Float32Array,
+  vocabularySize: number
+): number {
+  const upperBound = Math.min(
+    values.length,
+    vocabularySize,
+    MAX_USABLE_TOKEN_ID + 1
+  );
+
+  let bestId = 1;
+  let bestValue = -Infinity;
+
+  for (let index = 1; index < upperBound; index++) {
+    if (values[index] > bestValue) {
+      bestValue = values[index];
+      bestId = index;
+    }
+  }
+
+  return bestId;
+}
+
+async function main(): Promise<void> {
+  console.log("--- OSHPYT 18-LAYER WIDE-BODY TRAINING ---");
+  console.log("OSHPYT: Analyzing textbook for unique concepts...");
+
+  if (!fs.existsSync(DATA_PATH)) {
+    throw new Error(`Missing training data: ${DATA_PATH}`);
+  }
+
+  const rawData = fs.readFileSync(DATA_PATH, "utf-8")
+    .toLowerCase();
+
+  const tokenizer = new OshpytTokenizer();
+  tokenizer.buildVocab(rawData);
+
+  /*
+   * Required reserved vocabulary values must exist before parsing.
+   */
+ for (const requiredToken of [
+  "html",
+  "svg",
+  "render",
+  "frame_1",
+  "component_end",
+]) {
+    if (!tokenizer.vocab.has(requiredToken)) {
+      throw new Error(
+        `Vocabulary does not contain required token "${requiredToken}".`
+      );
+    }
+  }
+
+  if (tokenizer.vocab.size > MAX_USABLE_TOKEN_ID + 1) {
+    throw new Error(
+      `Vocabulary has ${tokenizer.vocab.size} entries. ` +
+      `Maximum supported count is ${MAX_USABLE_TOKEN_ID + 1}.`
+    );
+  }
+
+  const examples = parseTrainingExamples(rawData, tokenizer);
+
+  console.log(
+    `OSHPYT: ${tokenizer.vocab.size} tokens, ${examples.length} snippets.`
+  );
+
+  const weights = Array.from(
+    { length: LAYER_COUNT },
+    () => Tensor.allocate(SIZE, SIZE)
+  );
+
+  const activations = Array.from(
+    { length: LAYER_COUNT + 1 },
+    () => Tensor.allocate(1, SIZE)
+  );
+
+  const gradients = Array.from(
+    { length: LAYER_COUNT + 1 },
+    () => Tensor.allocate(1, SIZE)
+  );
+
+  const weightGradients = Array.from(
+    { length: LAYER_COUNT },
+    () => Tensor.allocate(SIZE, SIZE)
+  );
+
+  try {
+    initializeWeights(weights);
+
+    const startedAt = Date.now();
+
+    for (let epoch = 1; epoch <= EPOCHS; epoch++) {
+      let weightedLoss = 0.0;
+      let totalWeight = 0.0;
+      let correct = 0;
+      let totalPredictions = 0;
+
+      process.stdout.write(`Epoch ${epoch}/${EPOCHS} `);
+
+      for (const example of examples) {
+        const tokens = example.tokens;
+
+        for (let position = 1; position < tokens.length; position++) {
+          const goalToken = tokens[0];
+          const previousToken = tokens[position - 1];
+          const targetToken = tokens[position];
+
+          activations[0].update(
+            createInput(
+              goalToken,
+              previousToken,
+              position,
+              tokens.length - 1
+            )
+          );
+
+          for (let layer = 0; layer < LAYER_COUNT; layer++) {
+            activations[layer].matmulTo(
+              weights[layer],
+              activations[layer + 1]
+            );
+
+            if (layer < LAYER_COUNT - 1) {
+              activations[layer + 1].relu();
+            }
+          }
+
+          activations[LAYER_COUNT].softmax();
+
+          const probabilities = activations[LAYER_COUNT].download();
+          const targetText = tokenizer.decode([targetToken])
+            .toLowerCase()
+            .trim();
+
+          const targetWeight = getTargetWeight(
+            targetText,
+            position
+          );
+
+          const safeProbability = Math.max(
+            probabilities[targetToken],
+            1e-12
+          );
+
+          weightedLoss +=
+            -Math.log(safeProbability) * targetWeight;
+
+          totalWeight += targetWeight;
+          totalPredictions++;
+
+          if (
+            getArgMax(probabilities, tokenizer.vocab.size) ===
+            targetToken
+          ) {
+            correct++;
+          }
+
+          gradients[LAYER_COUNT].update(
+            createGradient(
+              probabilities,
+              targetToken,
+              targetWeight
+            )
+          );
+
+          for (let layer = LAYER_COUNT - 1; layer >= 0; layer--) {
+            weightGradients[layer].backwardTo(
+              activations[layer],
+              gradients[layer + 1]
+            );
+
+            gradients[layer].gradInputTo(
+              weights[layer],
+              gradients[layer + 1]
+            );
+
+            if (layer > 0) {
+              gradients[layer].reluBackwardFrom(
+                activations[layer]
+              );
+            }
+          }
+
+          for (let layer = 0; layer < LAYER_COUNT; layer++) {
+            weights[layer].optimizerStep(
+              weightGradients[layer],
+              LEARNING_RATE
+            );
+          }
+        }
+
+        process.stdout.write(".");
+      }
+
+     saveModel(weights, epoch, tokenizer);
+
+      const loss =
+        totalWeight > 0 ? weightedLoss / totalWeight : 0;
+
+      const accuracy =
+        totalPredictions > 0
+          ? (correct / totalPredictions) * 100
+          : 0;
+
+      const minutes =
+        (Date.now() - startedAt) / 1000 / 60;
+
+      console.log(
+        ` Loss=${loss.toFixed(4)}` +
+        ` Accuracy=${accuracy.toFixed(2)}%` +
+        ` Saved [${minutes.toFixed(1)} min]`
+      );
+    }
+
+    console.log("OSHPYT: Training complete.");
+  } finally {
+    destroyAll([
+      ...weights,
+      ...activations,
+      ...gradients,
+      ...weightGradients,
+    ]);
+  }
+}
+
+main().catch((error) => {
+  console.error(
+    "CRITICAL TRAINING ERROR:",
+    error instanceof Error ? error.message : error
+  );
+
+  process.exitCode = 1;
+});
+
+import koffi from 'koffi';
+
+// 1. Load our Engine
+const lib = koffi.load('./oshpyt_engine.dll');
+const oshpyt_matmul = lib.func('void oshpyt_matmul(float *A, float *B, float *C, int m, int n, int k)');
+
+/**
+ * A "Linear Layer" is the building block of a Transformer.
+ * It takes an input, multiplies it by weights, and gives an output.
+ */
+class LinearLayer {
+    gpuWeights: any; // Memory address on GPU
+    rows: number;
+    cols: number;
+
+    constructor(gpuWeights: any, rows: number, cols: number) {
+        this.gpuWeights = gpuWeights;
+        this.rows = rows;
+        this.cols = cols;
+    }
+
+    // This is the "Forward Pass"
+    forward(inputGpuPtr: any, batchSize: number): any {
+        // We need a place to store the result on the GPU
+        // In a real language, you'd have a 'malloc' helper here
+        // For this demo, we assume 'outputPtr' is prepared
+        console.log(`OSHPYT: Computing Linear Layer (${this.rows}x${this.cols})...`);
+        
+        // C = Input * Weights
+        // We call the DLL math we built!
+        // oshpyt_matmul(A, B, C, m, n, k)
+    }
+}

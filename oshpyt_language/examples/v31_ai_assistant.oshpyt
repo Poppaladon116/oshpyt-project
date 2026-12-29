@@ -1,0 +1,34 @@
+-- OSHPYT v3.1 Hybrid AI Assistant Demo (ml.ai + local custom Transformer)
+
+Import ml.ai as AI;
+Import ml.io as IO;
+
+{
+  Log "AI Backend Status:";
+  Log Call AI.Status();
+
+  Create sampleCode as String;
+  Set sampleCode to "Constant X is 7;\nLog X * 6;";
+  Log "Syntax check on sampleCode: " + Call AI.CheckOshpyt(sampleCode);
+
+  -- Switch to your local trained Transformer (models/oshpyt_transformer_v1)
+  Call AI.Configure("local", "oshpyt_transformer_v1");
+  Create turn1 as String;
+  Set turn1 to Call AI.Interact("The sun", "", "Continue in crisp prose.");
+  Create id1 as String;
+  Set id1 to Call AI.LastId();
+  Log "Local Turn 1 (" + id1 + "): " + turn1;
+
+  Create turn2 as String;
+  Set turn2 to Call AI.Interact("What happened next?", id1);
+  Log "Local Turn 2 (" + Call AI.LastId() + "): " + turn2;
+
+  -- When GEMINI_API_KEY / OPENAI_API_KEY / Ollama is active, switch to "auto"
+  -- and call:
+  --   Call AI.Configure("auto");
+  --   Create generated as String;
+  --   Set generated to Call AI.WriteOshpyt("Print Fibonacci up to 10 terms", "generated/fib.oshpyt");
+  --   Call AI.GenerateImage("Sunrise over a futuristic glass library", "generated/hero.png");
+  --   Call AI.GenerateVideo("Ocean waves softly catching golden morning light", "generated/waves.mp4", 6, "720p");
+  --   Call AI.BuildApp("Interactive Pomodoro timer in crisp dark mode", "generated/pomodoro_app");
+}

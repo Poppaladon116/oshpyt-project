@@ -13,6 +13,7 @@ export type TokenType =
   | "MINUS"
   | "STAR"
   | "SLASH"
+  | "PERCENT"
   | "DOT"
   | "LPAREN"
   | "RPAREN"
@@ -20,7 +21,9 @@ export type TokenType =
   | "RBRACE"
   | "LBRACKET"
   | "RBRACKET"
-  | "COMMA";
+  | "COMMA"
+  | "COLON"
+  | "SEMICOLON";
 
 export type Token = {
   type: TokenType;
@@ -109,6 +112,37 @@ export function lex(source: string): Token[] {
       continue;
     }
 
+    if (char === ":") {
+      tokens.push({ type: "COLON", value: char, line, col });
+      pos += 1;
+      col += 1;
+      continue;
+    }
+
+    if (char === ";") {
+      tokens.push({ type: "SEMICOLON", value: char, line, col });
+      pos += 1;
+      col += 1;
+      continue;
+    }
+
+    if (char === "%") {
+      tokens.push({ type: "PERCENT", value: char, line, col });
+      pos += 1;
+      col += 1;
+      continue;
+    }
+
+    if (char === "-" && source[pos + 1] === "-") {
+      pos += 2;
+      col += 2;
+      while (pos < source.length && source[pos] !== "\n") {
+        pos += 1;
+        col += 1;
+      }
+      continue;
+    }
+
     if (char === "+") {
       tokens.push({ type: "PLUS", value: char, line, col });
       pos += 1;
@@ -193,6 +227,40 @@ export function lex(source: string): Token[] {
           throw new LexerError(
             `Unterminated string beginning at ${startLine}:${startCol}.`
           );
+        }
+
+        if (source[pos] === "\\") {
+          if (pos + 1 >= source.length || source[pos + 1] === "\n") {
+            throw new LexerError(
+              `Unterminated string beginning at ${startLine}:${startCol}.`
+            );
+          }
+
+          const escaped = source[pos + 1];
+          switch (escaped) {
+            case "n":
+              value += "\n";
+              break;
+            case "r":
+              value += "\r";
+              break;
+            case "t":
+              value += "\t";
+              break;
+            case '"':
+              value += '"';
+              break;
+            case "\\":
+              value += "\\";
+              break;
+            default:
+              value += escaped;
+              break;
+          }
+
+          pos += 2;
+          col += 2;
+          continue;
         }
 
         value += source[pos];

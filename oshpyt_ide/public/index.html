@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OSHPYT Studio v3.1 — IDE &amp; Transformer Workbench</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge">OSHPYT</span>
+      <span class="brand-title">Studio v3.1</span>
+      <span id="active-file-pill" class="file-pill">No file open</span>
+    </div>
+
+    <div class="toolbar-actions">
+      <button id="btn-check" type="button" class="btn btn-secondary" title="Check Syntax (Ctrl+Shift+C)">Check</button>
+      <button id="btn-save" type="button" class="btn btn-secondary" title="Save File (Ctrl+S)">Save</button>
+      <button id="btn-run" type="button" class="btn btn-primary" title="Run Program (Ctrl+Enter)">&#9654; Run</button>
+      <button id="btn-preview-studio" type="button" class="btn btn-ghost">Preview <span id="preview-count-badge" class="badge hidden">0</span></button>
+      <button id="btn-toggle-ref" type="button" class="btn btn-ghost">v3.1 Docs</button>
+      <button id="btn-toggle-llm" type="button" class="btn btn-ghost active">LLM Studio</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left File Explorer -->
+    <aside class="sidebar">
+      <div class="panel-header">
+        <span>EXPLORER</span>
+        <button id="btn-new-file" class="icon-btn" title="New .oshpyt file">+ New</button>
+      </div>
+      <div id="file-tree" class="file-tree"></div>
+    </aside>
+
+    <!-- Center Editor + Console Split -->
+    <section class="center-pane">
+      <div id="editor-workspace" class="editor-workspace">
+        <div class="editor-shell">
+          <div id="gutter" class="gutter">1</div>
+          <div class="editor-stack">
+            <pre id="highlight-layer" class="highlight-layer" aria-hidden="true"></pre>
+            <textarea
+              id="code-editor"
+              class="code-editor"
+              aria-label="OSHPYT code editor"
+              spellcheck="false"
+              autocomplete="off"
+              autocapitalize="off"
+            ></textarea>
+          </div>
+        </div>
+
+        <div class="status-bar">
+          <span id="cursor-pos">Ln 1, Col 1</span>
+          <span id="syntax-status" class="status-ok">Ready</span>
+          <span id="token-count">0 tokens</span>
+        </div>
+
+        <div class="bottom-pane">
+          <div class="tab-bar">
+            <button type="button" class="tab-btn active" data-tab="console">Console</button>
+            <button type="button" class="tab-btn" data-tab="problems">Problems <span id="problem-badge" class="badge hidden">0</span></button>
+            <button type="button" class="tab-btn" data-tab="tokens">Tokens</button>
+            <button type="button" class="tab-btn" data-tab="ast">AST</button>
+            <div class="run-inputs">
+              <label title="Comma-separated files to preload before running (e.g. oshpyt_language/tokenizer.oshpyt)">
+                Preload:
+                <input id="preload-input" type="text" placeholder="optional .oshpyt preload" />
+              </label>
+              <label title="Lines fed to Input(...) calls, separated by |">
+                Stdin:
+                <input id="stdin-input" type="text" placeholder="line1|line2" />
+              </label>
+              <button id="btn-clear-console" type="button" class="icon-btn">Clear</button>
+            </div>
+          </div>
+
+          <div id="tab-console" class="tab-panel active">
+            <pre id="console-output" class="console-output">Welcome to OSHPYT Studio v3.1. Open an .oshpyt file or start typing, then press Ctrl+Enter to run.</pre>
+          </div>
+          <div id="tab-problems" class="tab-panel">
+            <div id="problems-list" class="problems-list">No syntax or runtime problems.</div>
+          </div>
+          <div id="tab-tokens" class="tab-panel">
+            <div id="tokens-view" class="inspector-view">Run Check to inspect lexer tokens.</div>
+          </div>
+          <div id="tab-ast" class="tab-panel">
+            <pre id="ast-view" class="inspector-view">Run Check to inspect parsed AST.</pre>
+          </div>
+        </div>
+      </div>
+
+      <!-- Full-Stage Preview Studio for Generated Apps, Images, Videos & .oshpyt -->
+      <div id="preview-workspace" class="preview-workspace hidden" aria-label="Created Media and App Preview Studio">
+        <div class="preview-topbar">
+          <div class="preview-title-wrap">
+            <h2 class="preview-heading">Preview Studio</h2>
+            <span class="preview-sub">Live apps, images, videos &amp; generated <code>.oshpyt</code> from <code>generated/</code></span>
+          </div>
+          <div class="preview-filters" role="group" aria-label="Filter creations by type">
+            <button type="button" class="filter-btn active" data-filter="all">All</button>
+            <button type="button" class="filter-btn" data-filter="app">Apps</button>
+            <button type="button" class="filter-btn" data-filter="image">Images</button>
+            <button type="button" class="filter-btn" data-filter="video">Videos</button>
+            <button type="button" class="filter-btn" data-filter="oshpyt">.oshpyt</button>
+          </div>
+          <div class="preview-top-actions">
+            <button id="btn-refresh-preview" type="button" class="btn btn-secondary">Refresh</button>
+            <button id="btn-back-code" type="button" class="btn btn-ghost">Back to Code</button>
+          </div>
+        </div>
+
+        <div class="preview-body">
+          <div id="preview-list" class="preview-list">
+            <div class="preview-empty">No created apps, images, or videos yet.</div>
+          </div>
+          <div class="preview-stage-wrap">
+            <div id="preview-stage-header" class="preview-stage-header">
+              <span id="preview-stage-title">Select an item on the left to preview</span>
+              <div id="preview-stage-actions" class="preview-stage-actions"></div>
+            </div>
+            <div id="preview-file-tabs" class="preview-file-tabs hidden"></div>
+            <div id="preview-stage" class="preview-stage">
+              <div class="preview-empty">Create an app, image, or video via AI Assistant (or run an <code>.oshpyt</code> script writing to <code>generated/</code>) to preview it here.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Transformer LLM Studio -->
+    <aside id="llm-panel" class="llm-panel">
+      <div class="panel-header">
+        <span>TRANSFORMER LLM STUDIO</span>
+        <button id="btn-refresh-model" class="icon-btn" title="Refresh model status">&#8635;</button>
+      </div>
+
+      <div id="model-status-card" class="card">
+        <div class="card-title">Checkpoint: <code>models/oshpyt_transformer_v1</code></div>
+        <div id="model-meta" class="model-meta">Loading status...</div>
+      </div>
+
+      <div id="ai-assistant-card" class="card">
+        <div class="card-title">AI Assistant (<code>ml.ai</code>)</div>
+        <div id="ai-meta" class="model-meta">Checking AI backends...</div>
+        <div class="grid-2">
+          <label class="field">
+            <span>Backend</span>
+            <select id="ai-provider">
+              <option value="auto" selected>Auto</option>
+              <option value="gemini">Gemini</option>
+              <option value="ollama">Ollama (Local)</option>
+              <option value="openai">OpenAI-Compat</option>
+              <option value="local">Local OSHPYT</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Mode</span>
+            <select id="ai-mode">
+              <option value="oshpyt" selected>Write .oshpyt</option>
+              <option value="chat">Educated Q&amp;A</option>
+              <option value="app">Build App</option>
+              <option value="image">Generate Image</option>
+              <option value="video">Generate Video</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>Instruction / Prompt</span>
+          <textarea id="ai-prompt" rows="2">Write an OSHPYT program that prints the first 10 Fibonacci numbers.</textarea>
+        </label>
+        <div class="grid-2">
+          <button id="btn-ai-run" type="button" class="btn btn-primary">Ask / Build</button>
+          <button id="btn-ai-insert" type="button" class="btn btn-secondary" disabled>Insert Code</button>
+        </div>
+        <div class="grid-2">
+          <span id="ai-session-meta" class="model-meta">Turn: new session</span>
+          <button id="btn-ai-reset" type="button" class="icon-btn">Reset Chat</button>
+        </div>
+        <pre id="ai-output" class="llm-output">Ready. Configure GEMINI_API_KEY, OPENAI_API_KEY, or run Ollama locally — or select Local OSHPYT.</pre>
+        <div id="ai-media-preview" class="ai-media-preview hidden"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Inference Playground</div>
+        <label class="field">
+          <span>Prompt</span>
+          <textarea id="llm-prompt" rows="2">The sun</textarea>
+        </label>
+        <div class="grid-3">
+          <label class="field">
+            <span>Temp</span>
+            <input id="llm-temp" type="number" step="0.1" min="0.1" max="2.0" value="0.5" />
+          </label>
+          <label class="field">
+            <span>Top-K</span>
+            <input id="llm-topk" type="number" step="1" min="1" max="200" value="10" />
+          </label>
+          <label class="field">
+            <span>Tokens</span>
+            <input id="llm-maxtokens" type="number" step="1" min="1" max="128" value="32" />
+          </label>
+        </div>
+        <div class="grid-2">
+          <label class="field">
+            <span>Top-P</span>
+            <input id="llm-topp" type="number" step="0.05" min="0.1" max="1.0" value="0.9" />
+          </label>
+          <label class="field">
+            <span>Rep Pen</span>
+            <input id="llm-reppen" type="number" step="0.05" min="1.0" max="2.0" value="1.15" />
+          </label>
+        </div>
+        <button id="btn-generate" class="btn btn-primary full-width">Generate Text</button>
+        <pre id="llm-output" class="llm-output">Generated text will appear here.</pre>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Train Transformer</div>
+        <label class="field">
+          <span>Corpus</span>
+          <select id="train-corpus">
+            <option value="data/train.txt" selected>data/train.txt</option>
+            <option value="data/oshpyt_qa_corpus.txt">data/oshpyt_qa_corpus.txt</option>
+          </select>
+        </label>
+        <div class="grid-3">
+          <label class="field">
+            <span>Vocab</span>
+            <input id="train-vocab" type="number" min="64" max="8192" step="64" value="2048" />
+          </label>
+          <label class="field">
+            <span>Context</span>
+            <input id="train-ctx" type="number" min="8" max="512" step="8" value="128" />
+          </label>
+          <label class="field">
+            <span>Width</span>
+            <input id="train-width" type="number" min="16" max="512" step="16" value="128" />
+          </label>
+        </div>
+        <div class="grid-3">
+          <label class="field">
+            <span>Heads</span>
+            <input id="train-heads" type="number" min="1" max="16" step="1" value="4" />
+          </label>
+          <label class="field">
+            <span>Layers</span>
+            <input id="train-layers" type="number" min="1" max="24" step="1" value="8" />
+          </label>
+          <label class="field">
+            <span>FFN</span>
+            <input id="train-ffn" type="number" min="32" max="2048" step="32" value="512" />
+          </label>
+        </div>
+        <div class="grid-2">
+          <label class="field">
+            <span>Activation</span>
+            <select id="train-act">
+              <option value="gelu" selected>gelu</option>
+              <option value="leaky_relu">leaky_relu</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Val Split</span>
+            <input id="train-valsplit" type="number" min="0" max="0.4" step="0.05" value="0.15" />
+          </label>
+        </div>
+        <div class="grid-2">
+          <label class="field">
+            <span>Dropout</span>
+            <input id="train-dropout" type="number" min="0" max="0.5" step="0.05" value="0.12" />
+          </label>
+          <label class="field">
+            <span>Cosine LR</span>
+            <input id="train-cosinelr" type="checkbox" checked />
+          </label>
+        </div>
+        <div class="grid-2">
+          <label class="field">
+            <span>Epochs</span>
+            <input id="train-epochs" type="number" min="1" max="200" value="12" />
+          </label>
+          <label class="field">
+            <span>Learning Rate</span>
+            <input id="train-lr" type="number" step="0.0005" min="0.0001" max="0.1" value="0.0025" />
+          </label>
+        </div>
+        <button id="btn-train" class="btn btn-secondary full-width">Start Training</button>
+        <div class="chart-legend">
+          <span class="legend-train">&#9632; Train Loss</span>
+          <span class="legend-val">&#9632; Val Loss</span>
+        </div>
+        <svg id="loss-chart" class="loss-chart" viewBox="0 0 260 72" preserveAspectRatio="none"></svg>
+        <pre id="train-log" class="train-log">Idle.</pre>
+      </div>
+    </aside>
+  </main>
+
+  <!-- Reference Modal -->
+  <div id="ref-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>OSHPYT v3.1 Quick Reference</h2>
+        <button id="btn-close-ref" class="icon-btn">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="ref-grid">
+          <div>
+            <h3>Core &amp; v3.1 Syntax</h3>
+            <ul>
+              <li><code>Constant NAME is expr;</code></li>
+              <li><code>Global x as Tensor;</code> / <code>Create x as Number;</code></li>
+              <li><code>Set x to expr;</code> / <code>Log expr;</code></li>
+              <li><code>Define Fn(a, b) { Return a % b; } Returns Number;</code></li>
+              <li><code>When cond then { ... } Otherwise { ... };</code></li>
+              <li><code>While cond { ... };</code> / <code>Repeat n times { ... };</code></li>
+              <li><code>Fail "error message";</code></li>
+              <li><code>Tensor [[1, 2], [3, 4]]</code> &amp; <code>T[0, :]</code> slicing</li>
+            </ul>
+          </div>
+          <div>
+            <h3><code>ml.*</code> Standard Library</h3>
+            <ul>
+              <li><code>Import ml.tensor as Tensor;</code> (<code>Zeros</code>, <code>Ones</code>, <code>MatMul</code>, <code>Add</code>, <code>Sub</code>, <code>Mul</code>, <code>GELU</code>, <code>RowSoftmax</code>, <code>TopKSample</code>, <code>LastRow</code>)</li>
+              <li><code>Import ml.tokenizer as Tokenizer;</code> (<code>BPETrain</code>, <code>Load</code>, <code>Save</code>, <code>Encode</code>, <code>Decode</code>)</li>
+              <li><code>Import ml.transformer as Transformer;</code> (<code>CausalLM</code>, <code>Forward</code>, <code>Load</code>, <code>Save</code>)</li>
+              <li><code>Import ml.data as DataLoader;</code> (<code>CausalLM</code>, <code>Reset</code>, <code>HasNext</code>, <code>Next</code>)</li>
+              <li><code>Import ml.loss as Loss;</code> (<code>CrossEntropy</code>)</li>
+              <li><code>Import ml.grad as Grad;</code> (<code>Backward</code>, <code>ClipGlobalNorm</code>)</li>
+              <li><code>Import ml.optimizer as Optimizer;</code> (<code>AdamW</code>, <code>ZeroGrad</code>, <code>Step</code>)</li>
+              <li><code>Import ml.io as IO;</code> (<code>ReadText</code>, <code>WriteText</code>, <code>Exists</code>)</li>
+              <li><code>Import ml.ai as AI;</code> (<code>Ask</code>, <code>Interact</code>, <code>LastId</code>, <code>ResetChat</code>, <code>WriteOshpyt</code>, <code>CheckOshpyt</code>, <code>GenerateImage</code>, <code>GenerateVideo</code>, <code>BuildApp</code>, <code>Configure</code>, <code>Status</code>)</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <dialog id="auth-modal" class="auth-dialog" aria-labelledby="auth-dialog-title">
+    <form id="auth-form" method="dialog" class="auth-form">
+      <h2 id="auth-dialog-title">OSHPYT Studio Access Token</h2>
+      <p class="model-meta">This server has <code>OSHPYT_API_TOKEN</code> enabled. Enter your access token to unlock API, AI Assistant, and Preview routes.</p>
+      <label class="field">
+        <span>Access Token</span>
+        <input id="auth-token-input" type="password" autocomplete="current-password" required placeholder="Enter OSHPYT_API_TOKEN" />
+      </label>
+      <p id="auth-error-msg" class="auth-error hidden"></p>
+      <button type="submit" class="btn btn-primary full-width">Unlock Studio</button>
+    </form>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

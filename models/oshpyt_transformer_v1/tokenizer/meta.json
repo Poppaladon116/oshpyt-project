@@ -1,0 +1,9 @@
+{
+  "mode": "bpe",
+  "padId": 0,
+  "unkId": 1,
+  "bosId": 2,
+  "eosId": 3,
+  "nlId": 4,
+  "vocabSize": 2048
+}

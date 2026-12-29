@@ -2,6 +2,7 @@
 node_modules/
 dist/
 coverage/
+generated/
 *.tsbuildinfo
 
 # Test fixtures
@@ -56,8 +57,20 @@ oshpyt_language/runtime/backups/
 *.bak
 *.backup.ts
 
+# Track the active trained OSHPYT Transformer v1 checkpoint for cloud builds
+!models/oshpyt_transformer_v1/
+!models/oshpyt_transformer_v1/**
+!models/oshpyt_transformer_v1/**/*.bin
+!models/oshpyt_transformer_v1/tokenizer/vocab.json
+
 # Historical Oshpyt language snapshots
 oshpyt_language/backups/
 oshpyt_language/runtime/backups/
 *.bak
 *.backup.ts
+
+# Track the active trained OSHPYT Transformer v1 checkpoint for cloud builds
+!models/oshpyt_transformer_v1/
+!models/oshpyt_transformer_v1/**
+!models/oshpyt_transformer_v1/**/*.bin
+!models/oshpyt_transformer_v1/tokenizer/vocab.json

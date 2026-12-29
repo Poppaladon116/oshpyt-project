@@ -4,12 +4,20 @@
   "private": true,
   "type": "module",
   "scripts": {
-  "dev": "tsx rnn_dev/server_rnn.ts",
-  "test": "vitest run",
-  "test:api": "vitest run test/api.chat.test.ts",
-  "oshpyt:run": "tsx oshpyt_language/runtime/cli.ts",
-  "test:oshpyt": "vitest run oshpyt_language/runtime/tests"
-},
+    "dev": "tsx rnn_dev/server_rnn.ts",
+    "test": "vitest run",
+    "test:api": "vitest run rnn_dev/test/api.chat.test.ts",
+    "oshpyt:run": "tsx oshpyt_language/runtime/cli.ts",
+    "test:oshpyt": "vitest run oshpyt_language/runtime/tests",
+    "build": "tsc -p rnn_dev/tsconfig.json",
+    "train": "tsx rnn_dev/train_transformer.ts",
+    "sample": "tsx rnn_dev/sample_transformer.ts",
+    "serve": "tsx rnn_dev/server_transformer.ts",
+    "ide": "tsx oshpyt_ide/server.ts",
+    "start": "node node_modules/tsx/dist/cli.mjs oshpyt_ide/server.ts",
+    "build:native:linux": "g++ -O3 -fopenmp -mavx2 -shared -fPIC tensor_engine.cpp -o liboshpyt_engine_avx2.so",
+    "test:ide": "vitest run oshpyt_ide"
+  },
   "dependencies": {
     "argon2": "^0.45.1",
     "connect-redis": "^10.0.0",
@@ -31,3 +39,4 @@
     "vitest": "^4.1.11"
   }
 }
+

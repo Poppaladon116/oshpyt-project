@@ -5,6 +5,10 @@ import { Interpreter, RuntimeError } from "./interpreter";
 import { lex } from "./lexer";
 import { Parser } from "./parser";
 import type { ImportNode, Node } from "./parser";
+import {
+  BUILTIN_MODULE_DEFAULT_ALIASES,
+  createBuiltinModuleNamespace,
+} from "./stdlib";
 
 export class ModuleRunner {
   private readonly loaded = new Set<string>();
@@ -14,6 +18,31 @@ export class ModuleRunner {
 
   async run(entryFile: string): Promise<void> {
     await this.load(resolve(entryFile), this.interpreter);
+  }
+
+  async runFiles(entryFiles: string[]): Promise<void> {
+    for (const entryFile of entryFiles) {
+      await this.load(resolve(entryFile), this.interpreter);
+    }
+  }
+
+  async runSource(source: string, virtualFilePath: string): Promise<void> {
+    const resolvedPath = resolve(virtualFilePath);
+    const nodes = new Parser(lex(source)).parse();
+    const imports = nodes.filter(
+      (node): node is ImportNode => node.type === "Import"
+    );
+
+    for (const imported of imports) {
+      await this.loadImport(resolvedPath, imported, this.interpreter);
+    }
+
+    const executableNodes: Node[] = nodes.filter(
+      (node) => node.type !== "Import"
+    );
+
+    this.interpreter.register(executableNodes, resolvedPath);
+    await this.interpreter.executeTopLevelCalls(executableNodes);
   }
 
   private async load(
@@ -66,6 +95,23 @@ export class ModuleRunner {
     imported: ImportNode,
     targetInterpreter: Interpreter
   ): Promise<void> {
+    const builtinNs = createBuiltinModuleNamespace(
+      imported.path,
+      targetInterpreter.getNativeBridge()
+    );
+
+    if (builtinNs !== undefined) {
+      const alias =
+        imported.alias ?? BUILTIN_MODULE_DEFAULT_ALIASES[imported.path];
+      if (!alias) {
+        throw new RuntimeError(
+          `Built-in module "${imported.path}" requires an alias.`
+        );
+      }
+      targetInterpreter.registerNativeNamespace(alias, builtinNs);
+      return;
+    }
+
     const importedPath = resolve(dirname(importingFile), imported.path);
 
     if (imported.alias === undefined) {
@@ -83,7 +129,11 @@ export class ModuleRunner {
       );
     }
 
-    const moduleInterpreter = new Interpreter();
+    const moduleInterpreter = new Interpreter(
+      targetInterpreter.getInputProvider(),
+      targetInterpreter.getNativeBridge(),
+      targetInterpreter.getOutputHandler()
+    );
 
     await this.load(importedPath, moduleInterpreter);
 

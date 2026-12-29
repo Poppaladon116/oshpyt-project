@@ -1,16 +1,40 @@
-import type {
-  BuiltinCallExpr,
-  CallNode,
-  DefineNode,
-  Expr,
-  FunctionCallExpr,
-  Node,
-  StatementNode,
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import {
+  BUILTIN_EXPRESSION_NAMES,
+  type BuiltinCallExpr,
+  type BuiltinExpressionName,
+  type CallNode,
+  type DefineNode,
+  type Expr,
+  type FunctionCallExpr,
+  type MultiSubscriptExpr,
+  type Node,
+  type SliceExpr,
+  type SourceLocation,
+  type StatementNode,
+  type SubscriptArg,
+  type VariableTypeName,
 } from "./parser";
+import {
+  isOpaqueValue,
+  type OpaqueValue,
+  OshpytNativeBridge,
+} from "./native-llm";
+import type { StdlibFn } from "./stdlib";
 
-export type RuntimeValue = string | number | boolean | RuntimeValue[];
+export type RuntimeDict = { [key: string]: RuntimeValue };
+
+export type RuntimeValue =
+  | string
+  | number
+  | boolean
+  | RuntimeValue[]
+  | RuntimeDict
+  | OpaqueValue;
 
 export type InputProvider = (prompt: string) => Promise<string>;
+export type OutputHandler = (value: RuntimeValue) => void;
 
 export class RuntimeError extends Error {}
 
@@ -19,28 +43,37 @@ class BreakSignal extends Error {}
 class ContinueSignal extends Error {}
 
 class ReturnSignal extends Error {
-  constructor(readonly value: RuntimeValue) {
+  constructor(readonly value: RuntimeValue | undefined) {
     super();
   }
 }
 
-type VariableTypeName = "String" | "Number" | "Boolean" | "List" | "Any";
+type SlotTypeName = VariableTypeName | "Any";
 
 type VariableSlot = {
-  typeName: VariableTypeName;
+  typeName: SlotTypeName;
   value?: RuntimeValue;
   initialized: boolean;
+  isConstant: boolean;
 };
+
+const BUILTIN_EXPRESSION_SET = new Set<string>(BUILTIN_EXPRESSION_NAMES);
+
+function isDict(value: RuntimeValue): value is RuntimeDict {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    !isOpaqueValue(value)
+  );
+}
 
 class Environment {
   private readonly values = new Map<string, VariableSlot>();
 
   constructor(private readonly parent?: Environment) {}
 
-  declare(
-    name: string,
-    typeName: "String" | "Number" | "Boolean" | "List"
-  ): void {
+  declare(name: string, typeName: VariableTypeName): void {
     if (this.values.has(name)) {
       throw new RuntimeError(`Variable "${name}" already exists in this scope.`);
     }
@@ -48,13 +81,15 @@ class Environment {
     this.values.set(name, {
       typeName,
       initialized: false,
+      isConstant: false,
     });
   }
 
   define(
     name: string,
     value: RuntimeValue,
-    typeName: VariableTypeName = "Any"
+    typeName: SlotTypeName = "Any",
+    isConstant = false
   ): void {
     if (this.values.has(name)) {
       throw new RuntimeError(`Variable "${name}" already exists in this scope.`);
@@ -62,8 +97,9 @@ class Environment {
 
     this.values.set(name, {
       typeName,
-      value: this.cloneValue(value),
+      value: cloneRuntimeValue(value),
       initialized: true,
+      isConstant,
     });
   }
 
@@ -71,8 +107,11 @@ class Environment {
     const slot = this.values.get(name);
 
     if (slot !== undefined) {
+      if (slot.isConstant) {
+        throw new RuntimeError(`Cannot reassign Constant "${name}".`);
+      }
       this.checkType(slot.typeName, value, name);
-      slot.value = this.cloneValue(value);
+      slot.value = cloneRuntimeValue(value);
       slot.initialized = true;
       return;
     }
@@ -95,7 +134,7 @@ class Environment {
         );
       }
 
-      return this.cloneValue(slot.value);
+      return cloneRuntimeValue(slot.value);
     }
 
     if (this.parent) {
@@ -130,7 +169,7 @@ class Environment {
   }
 
   private checkType(
-    typeName: VariableTypeName,
+    typeName: SlotTypeName,
     value: RuntimeValue,
     name: string
   ): void {
@@ -138,44 +177,107 @@ class Environment {
       return;
     }
 
-    const valid =
-      (typeName === "String" && typeof value === "string") ||
-      (typeName === "Number" && typeof value === "number") ||
-      (typeName === "Boolean" && typeof value === "boolean") ||
-      (typeName === "List" && Array.isArray(value));
+    let valid = false;
+    switch (typeName) {
+      case "String":
+        valid = typeof value === "string";
+        break;
+      case "Number":
+        valid = typeof value === "number";
+        break;
+      case "Boolean":
+        valid = typeof value === "boolean";
+        break;
+      case "List":
+        valid = Array.isArray(value);
+        break;
+      case "Dict":
+        valid = isDict(value);
+        break;
+      case "Tensor":
+        valid =
+          (isOpaqueValue(value) &&
+            (value.__oshpytType === "Tensor" || value.__oshpytType === "Loss")) ||
+          typeof value === "number";
+        break;
+      case "Tokenizer":
+        valid =
+          (isOpaqueValue(value) && value.__oshpytType === "Tokenizer") ||
+          typeof value === "number";
+        break;
+      case "Model":
+        valid =
+          (isOpaqueValue(value) && value.__oshpytType === "Model") ||
+          typeof value === "number";
+        break;
+      case "Optimizer":
+        valid =
+          (isOpaqueValue(value) && value.__oshpytType === "Optimizer") ||
+          typeof value === "number";
+        break;
+      case "DataLoader":
+        valid =
+          (isOpaqueValue(value) && value.__oshpytType === "DataLoader") ||
+          typeof value === "number";
+        break;
+      case "Batch":
+        valid = isOpaqueValue(value) && value.__oshpytType === "Batch";
+        break;
+      default:
+        valid = true;
+        break;
+    }
 
     if (!valid) {
       throw new RuntimeError(
-        `Type mismatch: variable "${name}" expects ${typeName}, received ${this.getTypeName(value)}.`
+        `Type mismatch: variable "${name}" expects ${typeName}, received ${getRuntimeTypeName(value)}.`
       );
     }
   }
+}
 
-  private getTypeName(
-    value: RuntimeValue
-  ): "String" | "Number" | "Boolean" | "List" {
-    if (Array.isArray(value)) {
-      return "List";
-    }
-
-    if (typeof value === "string") {
-      return "String";
-    }
-
-    if (typeof value === "number") {
-      return "Number";
-    }
-
-    return "Boolean";
+function getRuntimeTypeName(value: RuntimeValue): string {
+  if (isOpaqueValue(value)) {
+    return value.__oshpytType;
   }
 
-  private cloneValue(value: RuntimeValue): RuntimeValue {
-    if (!Array.isArray(value)) {
-      return value;
-    }
-
-    return value.map((item) => this.cloneValue(item));
+  if (Array.isArray(value)) {
+    return "List";
   }
+
+  if (isDict(value)) {
+    return "Dict";
+  }
+
+  if (typeof value === "string") {
+    return "String";
+  }
+
+  if (typeof value === "number") {
+    return "Number";
+  }
+
+  return "Boolean";
+}
+
+function cloneRuntimeValue(value: RuntimeValue): RuntimeValue {
+  if (isOpaqueValue(value)) {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneRuntimeValue(item));
+  }
+
+  if (isDict(value)) {
+    const copy: RuntimeDict = {};
+    for (const key of Object.keys(value)) {
+      copy[key] = cloneRuntimeValue(value[key]);
+    }
+    return copy;
+  }
+
+  return value;
 }
 
 export class Interpreter {
@@ -183,6 +285,7 @@ export class Interpreter {
 
   private readonly functions = new Map<string, DefineNode>();
   private readonly namespaces = new Map<string, Map<string, DefineNode>>();
+  private readonly nativeNamespaces = new Map<string, Map<string, StdlibFn>>();
   private readonly global = new Environment();
 
   constructor(
@@ -190,8 +293,24 @@ export class Interpreter {
       throw new RuntimeError(
         "Input is unavailable because no input provider was configured."
       );
+    },
+    private readonly nativeBridge = new OshpytNativeBridge(),
+    private readonly outputHandler: OutputHandler = (value) => {
+      console.log(value);
     }
   ) {}
+
+  getInputProvider(): InputProvider {
+    return this.inputProvider;
+  }
+
+  getNativeBridge(): OshpytNativeBridge {
+    return this.nativeBridge;
+  }
+
+  getOutputHandler(): OutputHandler {
+    return this.outputHandler;
+  }
 
   register(nodes: Node[], sourceName = "<source>"): void {
     for (const node of nodes) {
@@ -202,13 +321,7 @@ export class Interpreter {
       if (
         node.name === "Print" ||
         node.name === "Push" ||
-        node.name === "Length" ||
-        node.name === "Get" ||
-        node.name === "Pop" ||
-        node.name === "ToString" ||
-        node.name === "ToNumber" ||
-        node.name === "TypeOf" ||
-        node.name === "Input"
+        BUILTIN_EXPRESSION_SET.has(node.name)
       ) {
         throw new RuntimeError(
           `Cannot redefine reserved built-in "${node.name}" at ${sourceName}:${node.location.line}:${node.location.col}.`
@@ -236,16 +349,27 @@ export class Interpreter {
     alias: string,
     functions: Map<string, DefineNode>
   ): void {
-    if (this.namespaces.has(alias)) {
+    if (this.namespaces.has(alias) || this.nativeNamespaces.has(alias)) {
       throw new RuntimeError(`Import alias "${alias}" already exists.`);
     }
 
     this.namespaces.set(alias, new Map(functions));
   }
 
+  registerNativeNamespace(
+    alias: string,
+    functions: Map<string, StdlibFn>
+  ): void {
+    if (this.namespaces.has(alias) || this.nativeNamespaces.has(alias)) {
+      throw new RuntimeError(`Import alias "${alias}" already exists.`);
+    }
+
+    this.nativeNamespaces.set(alias, new Map(functions));
+  }
+
   async executeTopLevelCalls(nodes: Node[]): Promise<void> {
     for (const node of nodes) {
-      if (node.type !== "Define") {
+      if (node.type !== "Define" && node.type !== "Import") {
         await this.executeStatement(node, this.global, this.functions);
       }
     }
@@ -273,6 +397,19 @@ export class Interpreter {
         environment.declare(node.name, node.typeName);
         return;
 
+      case "Global":
+        this.global.declare(node.name, node.typeName);
+        return;
+
+      case "Constant":
+        environment.define(
+          node.name,
+          await this.evaluate(node.value, environment, functions),
+          "Any",
+          true
+        );
+        return;
+
       case "Set":
         environment.set(
           node.name,
@@ -286,14 +423,25 @@ export class Interpreter {
 
       case "Return":
         throw new ReturnSignal(
-          await this.evaluate(node.value, environment, functions)
+          node.value !== undefined
+            ? await this.evaluate(node.value, environment, functions)
+            : undefined
         );
+
+      case "Fail": {
+        const msg = await this.evaluate(node.message, environment, functions);
+        throw new RuntimeError(this.valueToString(msg));
+      }
 
       case "Break":
         throw new BreakSignal();
 
       case "Continue":
         throw new ContinueSignal();
+
+      case "Block":
+        await this.executeBlock(node.statements, environment, functions);
+        return;
 
       case "When": {
         const condition = await this.evaluate(
@@ -416,7 +564,7 @@ export class Interpreter {
 
     if (node.name === "Print") {
       this.expectStatementArguments(node, 1);
-      console.log(await this.evaluate(node.args[0], environment, functions));
+      this.outputHandler(await this.evaluate(node.args[0], environment, functions));
       return;
     }
 
@@ -434,9 +582,25 @@ export class Interpreter {
       const list = environment.getMutableList(listArgument.name);
 
       list.push(
-        this.cloneValue(await this.evaluate(node.args[1], environment, functions))
+        cloneRuntimeValue(
+          await this.evaluate(node.args[1], environment, functions)
+        )
       );
 
+      return;
+    }
+
+    if (BUILTIN_EXPRESSION_SET.has(node.name)) {
+      await this.evaluateBuiltinCall(
+        {
+          type: "BuiltinCall",
+          name: node.name as BuiltinExpressionName,
+          args: node.args,
+          location: node.location,
+        },
+        environment,
+        functions
+      );
       return;
     }
 
@@ -466,12 +630,55 @@ export class Interpreter {
 
         for (const element of expression.elements) {
           values.push(
-            this.cloneValue(await this.evaluate(element, environment, functions))
+            cloneRuntimeValue(
+              await this.evaluate(element, environment, functions)
+            )
           );
         }
 
         return values;
       }
+
+      case "DictLiteral": {
+        const dict: RuntimeDict = {};
+        for (const entry of expression.entries) {
+          const key = await this.evaluate(entry.key, environment, functions);
+          if (typeof key !== "string") {
+            throw new RuntimeError(
+              `Dictionary key must be String at ${expression.location.line}:${expression.location.col}.`
+            );
+          }
+          dict[key] = cloneRuntimeValue(
+            await this.evaluate(entry.value, environment, functions)
+          );
+        }
+        return dict;
+      }
+
+      case "TensorLiteral": {
+        const nested = await this.evaluate(expression.data, environment, functions);
+        return this.nativeBridge.v31TensorFromNested(nested);
+      }
+
+      case "Index":
+        return this.evaluateIndex(
+          await this.evaluate(expression.target, environment, functions),
+          await this.evaluate(expression.index, environment, functions),
+          expression.location
+        );
+
+      case "Slice":
+        return this.evaluateSlice(expression, environment, functions);
+
+      case "MultiSubscript":
+        return this.evaluateMultiSubscript(expression, environment, functions);
+
+      case "PropertyAccess":
+        return this.evaluatePropertyAccess(
+          await this.evaluate(expression.target, environment, functions),
+          expression.property,
+          expression.location
+        );
 
       case "BuiltinCall":
         return this.evaluateBuiltinCall(expression, environment, functions);
@@ -511,6 +718,213 @@ export class Interpreter {
       case "Binary":
         return this.evaluateBinary(expression, environment, functions);
     }
+  }
+
+  private async evaluateIndex(
+    target: RuntimeValue,
+    index: RuntimeValue,
+    loc: SourceLocation
+  ): Promise<RuntimeValue> {
+    if (isOpaqueValue(target) && target.__oshpytType === "Tensor") {
+      const idx = this.requireNumber(index, "Tensor index", loc);
+      return this.nativeBridge.v31TensorSubscript(target, [
+        { kind: "Index", index: idx },
+      ]);
+    }
+
+    if (typeof target === "string" || Array.isArray(target)) {
+      if (typeof index !== "number" || !Number.isInteger(index) || index < 0) {
+        throw new RuntimeError(
+          `Index must be a non-negative integer at ${loc.line}:${loc.col}.`
+        );
+      }
+
+      if (index >= target.length) {
+        throw new RuntimeError(
+          `Index ${index} is out of bounds at ${loc.line}:${loc.col}.`
+        );
+      }
+
+      return typeof target === "string"
+        ? target[index]
+        : cloneRuntimeValue(target[index]);
+    }
+
+    if (isDict(target)) {
+      if (typeof index !== "string") {
+        throw new RuntimeError(
+          `Dictionary index must be a String at ${loc.line}:${loc.col}.`
+        );
+      }
+
+      if (!Object.prototype.hasOwnProperty.call(target, index)) {
+        throw new RuntimeError(
+          `Key "${index}" not found in Dict at ${loc.line}:${loc.col}.`
+        );
+      }
+
+      return cloneRuntimeValue(target[index]);
+    }
+
+    throw new RuntimeError(
+      `Cannot index value of type ${getRuntimeTypeName(target)} at ${loc.line}:${loc.col}.`
+    );
+  }
+
+  private async evalSubscriptArg(
+    sub: SubscriptArg,
+    environment: Environment,
+    functions: Map<string, DefineNode>,
+    loc: SourceLocation
+  ): Promise<{
+    kind: "Index" | "Slice";
+    index?: number;
+    start?: number;
+    stop?: number;
+    stride?: number;
+  }> {
+    if (sub.kind === "Index") {
+      const val = await this.evaluate(sub.expr, environment, functions);
+      return { kind: "Index", index: this.requireNumber(val, "Subscript", loc) };
+    }
+
+    const start =
+      sub.start !== undefined
+        ? this.requireNumber(await this.evaluate(sub.start, environment, functions), "Slice", loc)
+        : undefined;
+    const stop =
+      sub.stop !== undefined
+        ? this.requireNumber(await this.evaluate(sub.stop, environment, functions), "Slice", loc)
+        : undefined;
+    const stride =
+      sub.stride !== undefined
+        ? this.requireNumber(await this.evaluate(sub.stride, environment, functions), "Slice", loc)
+        : undefined;
+
+    return { kind: "Slice", start, stop, stride };
+  }
+
+  private async evaluateSlice(
+    expr: SliceExpr,
+    environment: Environment,
+    functions: Map<string, DefineNode>
+  ): Promise<RuntimeValue> {
+    const target = await this.evaluate(expr.target, environment, functions);
+    const sub = await this.evalSubscriptArg(
+      { kind: "Slice", start: expr.start, stop: expr.stop, stride: expr.stride },
+      environment,
+      functions,
+      expr.location
+    );
+
+    if (isOpaqueValue(target) && target.__oshpytType === "Tensor") {
+      return this.nativeBridge.v31TensorSubscript(target, [sub]);
+    }
+
+    if (typeof target === "string" || Array.isArray(target)) {
+      const stride = sub.stride ?? 1;
+      if (!Number.isInteger(stride) || stride <= 0) {
+        throw new RuntimeError(
+          `Slice stride must be a positive integer at ${expr.location.line}:${expr.location.col}.`
+        );
+      }
+      const start = Math.max(0, Math.min(target.length, sub.start ?? 0));
+      const stop = Math.max(0, Math.min(target.length, sub.stop ?? target.length));
+
+      if (typeof target === "string") {
+        let out = "";
+        for (let i = start; i < stop; i += stride) {
+          out += target[i];
+        }
+        return out;
+      }
+
+      const out: RuntimeValue[] = [];
+      for (let i = start; i < stop; i += stride) {
+        out.push(cloneRuntimeValue(target[i]));
+      }
+      return out;
+    }
+
+    throw new RuntimeError(
+      `Cannot slice value of type ${getRuntimeTypeName(target)} at ${expr.location.line}:${expr.location.col}.`
+    );
+  }
+
+  private async evaluateMultiSubscript(
+    expr: MultiSubscriptExpr,
+    environment: Environment,
+    functions: Map<string, DefineNode>
+  ): Promise<RuntimeValue> {
+    const target = await this.evaluate(expr.target, environment, functions);
+    if (!isOpaqueValue(target) || target.__oshpytType !== "Tensor") {
+      throw new RuntimeError(
+        `Multi-dimensional subscripting requires Tensor at ${expr.location.line}:${expr.location.col}.`
+      );
+    }
+
+    const evaluatedSubs = [];
+    for (const sub of expr.subscripts) {
+      evaluatedSubs.push(
+        await this.evalSubscriptArg(sub, environment, functions, expr.location)
+      );
+    }
+
+    return this.nativeBridge.v31TensorSubscript(target, evaluatedSubs);
+  }
+
+  private evaluatePropertyAccess(
+    target: RuntimeValue,
+    property: string,
+    loc: SourceLocation
+  ): RuntimeValue {
+    if (isOpaqueValue(target)) {
+      if (target.__oshpytType === "Batch" && target.meta) {
+        if (property === "inputs") {
+          return target.meta.inputs as RuntimeValue;
+        }
+        if (property === "targets") {
+          return target.meta.targets as RuntimeValue;
+        }
+      }
+      if (target.__oshpytType === "Tensor" && target.shape) {
+        if (property === "shape") {
+          return [...target.shape];
+        }
+        if (property === "rows") {
+          return target.shape[0];
+        }
+        if (property === "cols") {
+          return target.shape[1] ?? 1;
+        }
+      }
+      throw new RuntimeError(
+        `Unsupported property "${property}" on ${target.__oshpytType} at ${loc.line}:${loc.col}.`
+      );
+    }
+
+    if (isDict(target)) {
+      if (Object.prototype.hasOwnProperty.call(target, property)) {
+        return cloneRuntimeValue(target[property]);
+      }
+      if (property === "length") {
+        return Object.keys(target).length;
+      }
+      throw new RuntimeError(
+        `Property "${property}" not found in Dict at ${loc.line}:${loc.col}.`
+      );
+    }
+
+    if (
+      property === "length" &&
+      (typeof target === "string" || Array.isArray(target))
+    ) {
+      return target.length;
+    }
+
+    throw new RuntimeError(
+      `Unsupported property "${property}" on ${getRuntimeTypeName(target)} at ${loc.line}:${loc.col}.`
+    );
   }
 
   private async evaluateFunctionCall(
@@ -561,32 +975,49 @@ export class Interpreter {
   ): Promise<RuntimeValue | undefined> {
     const functions = this.namespaces.get(namespace);
 
-    if (!functions) {
+    if (functions) {
+      const definition = functions.get(name);
+
+      if (!definition) {
+        throw new RuntimeError(
+          `Undefined function "${namespace}.${name}" at ${line}:${col}.`
+        );
+      }
+
+      if (args.length !== definition.params.length) {
+        throw new RuntimeError(
+          `Function "${namespace}.${name}" expects ${definition.params.length} argument(s), received ${args.length} at ${line}:${col}.`
+        );
+      }
+
+      return this.callUserFunction(
+        name,
+        args,
+        line,
+        col,
+        callerEnvironment,
+        functions
+      );
+    }
+
+    const nativeFns = this.nativeNamespaces.get(namespace);
+    if (!nativeFns) {
       throw new RuntimeError(`Undefined namespace "${namespace}" at ${line}:${col}.`);
     }
 
-    const definition = functions.get(name);
-
-    if (!definition) {
+    const fn = nativeFns.get(name);
+    if (!fn) {
       throw new RuntimeError(
         `Undefined function "${namespace}.${name}" at ${line}:${col}.`
       );
     }
 
-    if (args.length !== definition.params.length) {
-      throw new RuntimeError(
-        `Function "${namespace}.${name}" expects ${definition.params.length} argument(s), received ${args.length} at ${line}:${col}.`
-      );
+    const evaled: RuntimeValue[] = [];
+    for (const arg of args) {
+      evaled.push(await this.evaluate(arg, callerEnvironment, this.functions));
     }
 
-    return this.callUserFunction(
-      name,
-      args,
-      line,
-      col,
-      callerEnvironment,
-      functions
-    );
+    return (await fn(evaled, { line, col })) as RuntimeValue;
   }
 
   private async callUserFunction(
@@ -629,7 +1060,9 @@ export class Interpreter {
       }
     } catch (error) {
       if (error instanceof ReturnSignal) {
-        return this.cloneValue(error.value);
+        return error.value === undefined
+          ? undefined
+          : cloneRuntimeValue(error.value);
       }
 
       throw error;
@@ -638,145 +1071,506 @@ export class Interpreter {
     return undefined;
   }
 
+  private async evalArgs(
+    expression: BuiltinCallExpr,
+    expected: number,
+    environment: Environment,
+    functions: Map<string, DefineNode>
+  ): Promise<RuntimeValue[]> {
+    this.expectExpressionArguments(expression, expected);
+    const values: RuntimeValue[] = [];
+    for (const arg of expression.args) {
+      values.push(await this.evaluate(arg, environment, functions));
+    }
+    return values;
+  }
+
+  private requireNumber(
+    value: RuntimeValue,
+    fnName: string,
+    loc: SourceLocation
+  ): number {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      throw new RuntimeError(
+        `${fnName} expects a finite Number argument at ${loc.line}:${loc.col}.`
+      );
+    }
+    return value;
+  }
+
+  private requireString(
+    value: RuntimeValue,
+    fnName: string,
+    loc: SourceLocation
+  ): string {
+    if (typeof value !== "string") {
+      throw new RuntimeError(
+        `${fnName} expects a String argument at ${loc.line}:${loc.col}.`
+      );
+    }
+    return value;
+  }
+
+  private requireTensorRef(
+    value: RuntimeValue,
+    fnName: string,
+    loc: SourceLocation
+  ): number | OpaqueValue {
+    if (typeof value === "number") return value;
+    if (isOpaqueValue(value) && value.__oshpytType === "Tensor") return value;
+    throw new RuntimeError(
+      `${fnName} expects a Tensor argument at ${loc.line}:${loc.col}.`
+    );
+  }
+
   private async evaluateBuiltinCall(
     expression: BuiltinCallExpr,
     environment: Environment,
     functions: Map<string, DefineNode>
   ): Promise<RuntimeValue> {
-    if (expression.name === "Length") {
-      this.expectExpressionArguments(expression, 1);
+    const loc = expression.location;
+    const name = expression.name;
 
-      const list = await this.evaluate(
-        expression.args[0],
-        environment,
-        functions
-      );
+    switch (name) {
+      case "Length": {
+        const [arg] = await this.evalArgs(expression, 1, environment, functions);
+        if (!Array.isArray(arg) && typeof arg !== "string") {
+          throw new RuntimeError(
+            `Length expects a List argument at ${loc.line}:${loc.col}.`
+          );
+        }
+        return arg.length;
+      }
 
-      if (!Array.isArray(list)) {
-        throw new RuntimeError(
-          `Length expects a List argument at ${expression.location.line}:${expression.location.col}.`
+      case "Get": {
+        this.expectExpressionArguments(expression, 2);
+        const list = await this.evaluate(expression.args[0], environment, functions);
+        if (!Array.isArray(list)) {
+          throw new RuntimeError(
+            `Get expects a List as its first argument at ${loc.line}:${loc.col}.`
+          );
+        }
+        const index = await this.evaluateListIndex(
+          expression.args[1],
+          environment,
+          expression,
+          functions
+        );
+        if (index >= list.length) {
+          throw new RuntimeError(
+            `List index ${index} is out of bounds at ${loc.line}:${loc.col}.`
+          );
+        }
+        return cloneRuntimeValue(list[index]);
+      }
+
+      case "Pop": {
+        this.expectExpressionArguments(expression, 1);
+        const listArgument = expression.args[0];
+        if (listArgument.type !== "Identifier") {
+          throw new RuntimeError(
+            `Pop expects a List variable as its argument at ${loc.line}:${loc.col}.`
+          );
+        }
+        const list = environment.getMutableList(listArgument.name);
+        if (list.length === 0) {
+          throw new RuntimeError(
+            `Cannot Pop from an empty List at ${loc.line}:${loc.col}.`
+          );
+        }
+        return cloneRuntimeValue(list.pop() as RuntimeValue);
+      }
+
+      case "ToString": {
+        const [arg] = await this.evalArgs(expression, 1, environment, functions);
+        return this.valueToString(arg);
+      }
+
+      case "ToNumber": {
+        const [arg] = await this.evalArgs(expression, 1, environment, functions);
+        if (typeof arg !== "string") {
+          throw new RuntimeError(
+            `ToNumber expects a String argument at ${loc.line}:${loc.col}.`
+          );
+        }
+        const normalized = arg.trim();
+        if (normalized === "" || !Number.isFinite(Number(normalized))) {
+          throw new RuntimeError(
+            `ToNumber could not convert "${arg}" to Number at ${loc.line}:${loc.col}.`
+          );
+        }
+        return Number(normalized);
+      }
+
+      case "TypeOf": {
+        const [arg] = await this.evalArgs(expression, 1, environment, functions);
+        return getRuntimeTypeName(arg);
+      }
+
+      case "Input": {
+        const [prompt] = await this.evalArgs(expression, 1, environment, functions);
+        if (typeof prompt !== "string") {
+          throw new RuntimeError(
+            `Input expects a String prompt at ${loc.line}:${loc.col}.`
+          );
+        }
+        return this.inputProvider(prompt);
+      }
+
+      case "Exp": {
+        const [x] = await this.evalArgs(expression, 1, environment, functions);
+        return Math.exp(this.requireNumber(x, name, loc));
+      }
+
+      case "Log": {
+        const [x] = await this.evalArgs(expression, 1, environment, functions);
+        const n = this.requireNumber(x, name, loc);
+        if (n <= 0) {
+          throw new RuntimeError(`Log expects a positive Number at ${loc.line}:${loc.col}.`);
+        }
+        return Math.log(n);
+      }
+
+      case "Sqrt": {
+        const [x] = await this.evalArgs(expression, 1, environment, functions);
+        const n = this.requireNumber(x, name, loc);
+        if (n < 0) {
+          throw new RuntimeError(`Sqrt expects a non-negative Number at ${loc.line}:${loc.col}.`);
+        }
+        return Math.sqrt(n);
+      }
+
+      case "Pow": {
+        const [base, exp] = await this.evalArgs(expression, 2, environment, functions);
+        return Math.pow(
+          this.requireNumber(base, name, loc),
+          this.requireNumber(exp, name, loc)
         );
       }
 
-      return list.length;
+      case "Abs": {
+        const [x] = await this.evalArgs(expression, 1, environment, functions);
+        return Math.abs(this.requireNumber(x, name, loc));
+      }
+
+      case "Floor": {
+        const [x] = await this.evalArgs(expression, 1, environment, functions);
+        return Math.floor(this.requireNumber(x, name, loc));
+      }
+
+      case "Sin": {
+        const [x] = await this.evalArgs(expression, 1, environment, functions);
+        return Math.sin(this.requireNumber(x, name, loc));
+      }
+
+      case "Cos": {
+        const [x] = await this.evalArgs(expression, 1, environment, functions);
+        return Math.cos(this.requireNumber(x, name, loc));
+      }
+
+      case "Slice": {
+        const [seq, startVal, endVal] = await this.evalArgs(
+          expression,
+          3,
+          environment,
+          functions
+        );
+        const start = this.requireNumber(startVal, name, loc);
+        const end = this.requireNumber(endVal, name, loc);
+        if (typeof seq === "string") {
+          return seq.slice(start, end);
+        }
+        if (Array.isArray(seq)) {
+          return seq.slice(start, end).map((item) => cloneRuntimeValue(item));
+        }
+        throw new RuntimeError(
+          `Slice expects String or List as first argument at ${loc.line}:${loc.col}.`
+        );
+      }
+
+      case "Split": {
+        const [strVal, sepVal] = await this.evalArgs(
+          expression,
+          2,
+          environment,
+          functions
+        );
+        const str = this.requireString(strVal, name, loc);
+        const sep = this.requireString(sepVal, name, loc);
+        return str.split(sep);
+      }
+
+      case "Join": {
+        const [listVal, sepVal] = await this.evalArgs(
+          expression,
+          2,
+          environment,
+          functions
+        );
+        if (!Array.isArray(listVal)) {
+          throw new RuntimeError(`Join expects a List as first argument at ${loc.line}:${loc.col}.`);
+        }
+        const sep = this.requireString(sepVal, name, loc);
+        return listVal.map((item) => this.valueToString(item)).join(sep);
+      }
+
+      case "Contains": {
+        const [container, item] = await this.evalArgs(
+          expression,
+          2,
+          environment,
+          functions
+        );
+        if (typeof container === "string") {
+          return container.includes(this.requireString(item, name, loc));
+        }
+        if (Array.isArray(container)) {
+          return container.some((el) => this.valuesEqual(el, item));
+        }
+        if (isDict(container)) {
+          return Object.prototype.hasOwnProperty.call(
+            container,
+            this.requireString(item, name, loc)
+          );
+        }
+        throw new RuntimeError(
+          `Contains expects String, List, or Dict as first argument at ${loc.line}:${loc.col}.`
+        );
+      }
+
+      case "CharCode": {
+        const [strVal] = await this.evalArgs(expression, 1, environment, functions);
+        const str = this.requireString(strVal, name, loc);
+        if (str.length === 0) {
+          throw new RuntimeError(`CharCode expects a non-empty String at ${loc.line}:${loc.col}.`);
+        }
+        return str.charCodeAt(0);
+      }
+
+      case "Keys": {
+        const [dictVal] = await this.evalArgs(expression, 1, environment, functions);
+        if (!isDict(dictVal)) {
+          throw new RuntimeError(`Keys expects a Dict argument at ${loc.line}:${loc.col}.`);
+        }
+        return Object.keys(dictVal);
+      }
+
+      case "ReadFile": {
+        const [filePathVal] = await this.evalArgs(expression, 1, environment, functions);
+        const filePath = this.requireString(filePathVal, name, loc);
+        return readFileSync(filePath, "utf8");
+      }
+
+      case "WriteFile": {
+        const [filePathVal, contentVal] = await this.evalArgs(
+          expression,
+          2,
+          environment,
+          functions
+        );
+        const filePath = this.requireString(filePathVal, name, loc);
+        const content = this.requireString(contentVal, name, loc);
+        mkdirSync(dirname(filePath), { recursive: true });
+        writeFileSync(filePath, content, "utf8");
+        return true;
+      }
+
+      case "FileExists": {
+        const [filePathVal] = await this.evalArgs(expression, 1, environment, functions);
+        return existsSync(this.requireString(filePathVal, name, loc));
+      }
+
+      case "TensorAllocate": {
+        const [rowsVal, colsVal] = await this.evalArgs(
+          expression,
+          2,
+          environment,
+          functions
+        );
+        return this.nativeBridge.tensorAllocate(
+          this.requireNumber(rowsVal, name, loc),
+          this.requireNumber(colsVal, name, loc)
+        );
+      }
+
+      case "TensorFromList": {
+        const [listVal, rowsVal, colsVal] = await this.evalArgs(
+          expression,
+          3,
+          environment,
+          functions
+        );
+        if (!Array.isArray(listVal)) {
+          throw new RuntimeError(
+            `TensorFromList expects a List of Numbers as first argument at ${loc.line}:${loc.col}.`
+          );
+        }
+        const numbers = listVal.map((item) => this.requireNumber(item, name, loc));
+        return this.nativeBridge.tensorFromList(
+          numbers,
+          this.requireNumber(rowsVal, name, loc),
+          this.requireNumber(colsVal, name, loc)
+        );
+      }
+
+      case "TensorToList": {
+        const [handleVal] = await this.evalArgs(expression, 1, environment, functions);
+        return this.nativeBridge.tensorToList(this.requireTensorRef(handleVal, name, loc));
+      }
+
+      case "TensorMatmul": {
+        const [aVal, bVal] = await this.evalArgs(expression, 2, environment, functions);
+        return this.nativeBridge.tensorMatmul(
+          this.requireTensorRef(aVal, name, loc),
+          this.requireTensorRef(bVal, name, loc)
+        );
+      }
+
+      case "TensorAdd": {
+        const [aVal, bVal] = await this.evalArgs(expression, 2, environment, functions);
+        return this.nativeBridge.tensorAdd(
+          this.requireTensorRef(aVal, name, loc),
+          this.requireTensorRef(bVal, name, loc)
+        );
+      }
+
+      case "TensorSub": {
+        const [aVal, bVal] = await this.evalArgs(expression, 2, environment, functions);
+        return this.nativeBridge.tensorSub(
+          this.requireTensorRef(aVal, name, loc),
+          this.requireTensorRef(bVal, name, loc)
+        );
+      }
+
+      case "TensorMul": {
+        const [aVal, bVal] = await this.evalArgs(expression, 2, environment, functions);
+        return this.nativeBridge.tensorMul(
+          this.requireTensorRef(aVal, name, loc),
+          this.requireTensorRef(bVal, name, loc)
+        );
+      }
+
+      case "TensorScale": {
+        const [hVal, factorVal] = await this.evalArgs(
+          expression,
+          2,
+          environment,
+          functions
+        );
+        return this.nativeBridge.tensorScale(
+          this.requireTensorRef(hVal, name, loc),
+          this.requireNumber(factorVal, name, loc)
+        );
+      }
+
+      case "TensorRelu": {
+        const [hVal] = await this.evalArgs(expression, 1, environment, functions);
+        return this.nativeBridge.tensorRelu(this.requireTensorRef(hVal, name, loc));
+      }
+
+      case "TensorGelu": {
+        const [hVal] = await this.evalArgs(expression, 1, environment, functions);
+        return this.nativeBridge.tensorGelu(this.requireTensorRef(hVal, name, loc));
+      }
+
+      case "TensorSoftmax": {
+        const [hVal] = await this.evalArgs(expression, 1, environment, functions);
+        return this.nativeBridge.tensorSoftmax(this.requireTensorRef(hVal, name, loc));
+      }
+
+      case "TensorDestroy": {
+        const [hVal] = await this.evalArgs(expression, 1, environment, functions);
+        return this.nativeBridge.tensorDestroy(this.requireTensorRef(hVal, name, loc));
+      }
+
+      case "LoadModel": {
+        const [dirVal] = await this.evalArgs(expression, 1, environment, functions);
+        return this.nativeBridge.loadModel(this.requireString(dirVal, name, loc));
+      }
+
+      case "TrainModel": {
+        const [corpusVal, dirVal, epochsVal, lrVal] = await this.evalArgs(
+          expression,
+          4,
+          environment,
+          functions
+        );
+        return this.nativeBridge.trainModel(
+          this.requireString(corpusVal, name, loc),
+          this.requireString(dirVal, name, loc),
+          this.requireNumber(epochsVal, name, loc),
+          this.requireNumber(lrVal, name, loc)
+        );
+      }
+
+      case "GenerateText": {
+        const [handleVal, promptVal, maxTokensVal, tempVal] = await this.evalArgs(
+          expression,
+          4,
+          environment,
+          functions
+        );
+        return this.nativeBridge.generateText(
+          this.requireNumber(handleVal, name, loc),
+          this.requireString(promptVal, name, loc),
+          this.requireNumber(maxTokensVal, name, loc),
+          this.requireNumber(tempVal, name, loc)
+        );
+      }
+
+      case "TokenizeText": {
+        const [handleVal, textVal] = await this.evalArgs(
+          expression,
+          2,
+          environment,
+          functions
+        );
+        return this.nativeBridge.tokenizeText(
+          this.requireNumber(handleVal, name, loc),
+          this.requireString(textVal, name, loc)
+        );
+      }
+
+      case "DecodeTokens": {
+        const [handleVal, idsVal] = await this.evalArgs(
+          expression,
+          2,
+          environment,
+          functions
+        );
+        if (!Array.isArray(idsVal)) {
+          throw new RuntimeError(`DecodeTokens expects List of token IDs at ${loc.line}:${loc.col}.`);
+        }
+        return this.nativeBridge.decodeTokensForModel(
+          this.requireNumber(handleVal, name, loc),
+          idsVal.map((v) => this.requireNumber(v, name, loc))
+        );
+      }
+
+      case "TopKSample": {
+        const [logitsVal, tempVal, topKVal] = await this.evalArgs(
+          expression,
+          3,
+          environment,
+          functions
+        );
+        return this.nativeBridge.v31TopKSample(
+          this.requireTensorRef(logitsVal, name, loc),
+          this.requireNumber(tempVal, name, loc),
+          this.requireNumber(topKVal, name, loc)
+        );
+      }
+
+      case "ModelInfo": {
+        const [handleVal] = await this.evalArgs(expression, 1, environment, functions);
+        return this.nativeBridge.modelInfo(this.requireNumber(handleVal, name, loc));
+      }
+
+      case "DestroyModel": {
+        const [handleVal] = await this.evalArgs(expression, 1, environment, functions);
+        return this.nativeBridge.destroyModel(this.requireNumber(handleVal, name, loc));
+      }
     }
-
-    if (expression.name === "Get") {
-      this.expectExpressionArguments(expression, 2);
-
-      const list = await this.evaluate(
-        expression.args[0],
-        environment,
-        functions
-      );
-
-      if (!Array.isArray(list)) {
-        throw new RuntimeError(
-          `Get expects a List as its first argument at ${expression.location.line}:${expression.location.col}.`
-        );
-      }
-
-      const index = await this.evaluateListIndex(
-        expression.args[1],
-        environment,
-        expression,
-        functions
-      );
-
-      if (index >= list.length) {
-        throw new RuntimeError(
-          `List index ${index} is out of bounds at ${expression.location.line}:${expression.location.col}.`
-        );
-      }
-
-      return this.cloneValue(list[index]);
-    }
-
-    if (expression.name === "Pop") {
-      this.expectExpressionArguments(expression, 1);
-
-      const listArgument = expression.args[0];
-
-      if (listArgument.type !== "Identifier") {
-        throw new RuntimeError(
-          `Pop expects a List variable as its argument at ${expression.location.line}:${expression.location.col}.`
-        );
-      }
-
-      const list = environment.getMutableList(listArgument.name);
-
-      if (list.length === 0) {
-        throw new RuntimeError(
-          `Cannot Pop from an empty List at ${expression.location.line}:${expression.location.col}.`
-        );
-      }
-
-      return this.cloneValue(list.pop() as RuntimeValue);
-    }
-
-    if (expression.name === "ToString") {
-      this.expectExpressionArguments(expression, 1);
-
-      return this.valueToString(
-        await this.evaluate(expression.args[0], environment, functions)
-      );
-    }
-
-    if (expression.name === "ToNumber") {
-      this.expectExpressionArguments(expression, 1);
-
-      const value = await this.evaluate(
-        expression.args[0],
-        environment,
-        functions
-      );
-
-      if (typeof value !== "string") {
-        throw new RuntimeError(
-          `ToNumber expects a String argument at ${expression.location.line}:${expression.location.col}.`
-        );
-      }
-
-      const normalized = value.trim();
-
-      if (normalized === "" || !Number.isFinite(Number(normalized))) {
-        throw new RuntimeError(
-          `ToNumber could not convert "${value}" to Number at ${expression.location.line}:${expression.location.col}.`
-        );
-      }
-
-      return Number(normalized);
-    }
-
-    if (expression.name === "TypeOf") {
-      this.expectExpressionArguments(expression, 1);
-
-      return this.getTypeName(
-        await this.evaluate(expression.args[0], environment, functions)
-      );
-    }
-
-    if (expression.name === "Input") {
-      this.expectExpressionArguments(expression, 1);
-
-      const prompt = await this.evaluate(
-        expression.args[0],
-        environment,
-        functions
-      );
-
-      if (typeof prompt !== "string") {
-        throw new RuntimeError(
-          `Input expects a String prompt at ${expression.location.line}:${expression.location.col}.`
-        );
-      }
-
-      return this.inputProvider(prompt);
-    }
-
-    throw new RuntimeError(
-      `Unsupported built-in "${expression.name}" at ${expression.location.line}:${expression.location.col}.`
-    );
   }
 
   private expectStatementArguments(node: CallNode, expected: number): void {
@@ -885,6 +1679,19 @@ export class Interpreter {
         return left + right;
       }
 
+      if (Array.isArray(left) && Array.isArray(right)) {
+        return [
+          ...left.map((item) => cloneRuntimeValue(item)),
+          ...right.map((item) => cloneRuntimeValue(item)),
+        ];
+      }
+
+      if (Array.isArray(left) || Array.isArray(right)) {
+        throw new RuntimeError(
+          `Operator "+" expects two Lists when adding Lists at ${expression.location.line}:${expression.location.col}.`
+        );
+      }
+
       throw new RuntimeError(
         `Operator "+" expects two Numbers or two Strings at ${expression.location.line}:${expression.location.col}.`
       );
@@ -893,7 +1700,8 @@ export class Interpreter {
     if (
       expression.operator === "-" ||
       expression.operator === "*" ||
-      expression.operator === "/"
+      expression.operator === "/" ||
+      expression.operator === "%"
     ) {
       if (typeof left !== "number" || typeof right !== "number") {
         throw new RuntimeError(
@@ -916,6 +1724,15 @@ export class Interpreter {
           }
 
           return left / right;
+
+        case "%":
+          if (right === 0) {
+            throw new RuntimeError(
+              `Modulo by zero at ${expression.location.line}:${expression.location.col}.`
+            );
+          }
+
+          return left % right;
       }
     }
 
@@ -954,40 +1771,35 @@ export class Interpreter {
   }
 
   private valueToString(value: RuntimeValue): string {
+    if (isOpaqueValue(value)) {
+      const shapeStr = value.shape ? ` shape=[${value.shape.join(", ")}]` : "";
+      return `<${value.__oshpytType} #${value.handle}${shapeStr}>`;
+    }
+
     if (Array.isArray(value)) {
       return `[${value.map((item) => this.valueToString(item)).join(", ")}]`;
+    }
+
+    if (isDict(value)) {
+      const pairs = Object.keys(value).map(
+        (key) => `"${key}": ${this.valueToString(value[key])}`
+      );
+      return `{${pairs.join(", ")}}`;
     }
 
     return String(value);
   }
 
-  private getTypeName(
-    value: RuntimeValue
-  ): "String" | "Number" | "Boolean" | "List" {
-    if (Array.isArray(value)) {
-      return "List";
-    }
-
-    if (typeof value === "string") {
-      return "String";
-    }
-
-    if (typeof value === "number") {
-      return "Number";
-    }
-
-    return "Boolean";
-  }
-
-  private cloneValue(value: RuntimeValue): RuntimeValue {
-    if (!Array.isArray(value)) {
-      return value;
-    }
-
-    return value.map((item) => this.cloneValue(item));
-  }
-
   private valuesEqual(left: RuntimeValue, right: RuntimeValue): boolean {
+    if (isOpaqueValue(left) || isOpaqueValue(right)) {
+      return (
+        isOpaqueValue(left) &&
+        isOpaqueValue(right) &&
+        left.__oshpytType === right.__oshpytType &&
+        left.handle === right.handle
+      );
+    }
+
     if (Array.isArray(left) || Array.isArray(right)) {
       if (!Array.isArray(left) || !Array.isArray(right)) {
         return false;
@@ -999,6 +1811,24 @@ export class Interpreter {
 
       return left.every((value, index) =>
         this.valuesEqual(value, right[index])
+      );
+    }
+
+    if (isDict(left) || isDict(right)) {
+      if (!isDict(left) || !isDict(right)) {
+        return false;
+      }
+
+      const leftKeys = Object.keys(left);
+      const rightKeys = Object.keys(right);
+      if (leftKeys.length !== rightKeys.length) {
+        return false;
+      }
+
+      return leftKeys.every(
+        (key) =>
+          Object.prototype.hasOwnProperty.call(right, key) &&
+          this.valuesEqual(left[key], right[key])
       );
     }
 
