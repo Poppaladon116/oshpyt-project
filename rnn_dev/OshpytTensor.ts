@@ -150,6 +150,22 @@ const oshpyt_is_cuda = lib.func(
   "int oshpyt_is_cuda()"
 );
 
+const oshpyt_embed_forward = lib.func(
+  "void oshpyt_embed_forward(float *input_ids, float *token_emb, float *pos_emb, float *out, int seq_len, int vocab, int width)"
+);
+
+const oshpyt_embed_single_token = lib.func(
+  "void oshpyt_embed_single_token(float *token_emb, float *pos_emb, float *out_row, int vocab, int width, int token_id, int pos)"
+);
+
+const oshpyt_embed_backward = lib.func(
+  "void oshpyt_embed_backward(float *input_ids, float *grad_hidden, float *grad_token_emb, float *grad_pos_emb, int seq_len, int vocab, int width)"
+);
+
+const oshpyt_cross_entropy = lib.func(
+  "float oshpyt_cross_entropy(float *logits, float *target_ids, float *loss_mask, float *grad_logits, int seq_len, int vocab)"
+);
+
 const oshpyt_sum_sq = lib.func(
   "float oshpyt_sum_sq(float *data, int size)"
 );
@@ -604,6 +620,107 @@ export class Tensor {
 
   static isCudaActive(): boolean {
     return oshpyt_is_cuda() === 1;
+  }
+
+  embedForwardTo(
+    inputIds: Tensor,
+    posEmbedding: Tensor | null,
+    out: Tensor
+  ): void {
+    this.assertAlive();
+    inputIds.assertAlive();
+    out.assertAlive();
+    if (posEmbedding) posEmbedding.assertAlive();
+    if (out.rows !== inputIds.rows || out.cols !== this.cols) {
+      throw new Error(
+        `embedForwardTo mismatch: seq=${inputIds.rows}, emb=${this.rows}x${this.cols}, out=${out.rows}x${out.cols}.`
+      );
+    }
+    oshpyt_embed_forward(
+      inputIds.ptr,
+      this.ptr,
+      posEmbedding ? posEmbedding.ptr : null,
+      out.ptr,
+      inputIds.rows,
+      this.rows,
+      this.cols
+    );
+  }
+
+  embedSingleTokenTo(
+    posEmbedding: Tensor | null,
+    outRow: Tensor,
+    tokenId: number,
+    pos: number
+  ): void {
+    this.assertAlive();
+    outRow.assertAlive();
+    if (posEmbedding) posEmbedding.assertAlive();
+    if (outRow.rows !== 1 || outRow.cols !== this.cols) {
+      throw new Error(
+        `embedSingleTokenTo mismatch: outRow=${outRow.rows}x${outRow.cols}, width=${this.cols}.`
+      );
+    }
+    oshpyt_embed_single_token(
+      this.ptr,
+      posEmbedding ? posEmbedding.ptr : null,
+      outRow.ptr,
+      this.rows,
+      this.cols,
+      Math.floor(tokenId),
+      Math.floor(pos)
+    );
+  }
+
+  embedBackwardFrom(
+    inputIds: Tensor,
+    gradHidden: Tensor,
+    gradPosEmbedding: Tensor | null
+  ): void {
+    this.assertAlive();
+    inputIds.assertAlive();
+    gradHidden.assertAlive();
+    if (gradPosEmbedding) gradPosEmbedding.assertAlive();
+    if (gradHidden.rows !== inputIds.rows || gradHidden.cols !== this.cols) {
+      throw new Error(
+        `embedBackwardFrom mismatch: gradHidden=${gradHidden.rows}x${gradHidden.cols}, emb=${this.rows}x${this.cols}.`
+      );
+    }
+    oshpyt_embed_backward(
+      inputIds.ptr,
+      gradHidden.ptr,
+      this.ptr,
+      gradPosEmbedding ? gradPosEmbedding.ptr : null,
+      inputIds.rows,
+      this.rows,
+      this.cols
+    );
+  }
+
+  crossEntropyLossTo(
+    targetIds: Tensor,
+    lossMask: Tensor | null,
+    gradLogits: Tensor | null
+  ): number {
+    this.assertAlive();
+    targetIds.assertAlive();
+    if (lossMask) lossMask.assertAlive();
+    if (gradLogits) {
+      gradLogits.assertAlive();
+      if (gradLogits.rows !== this.rows || gradLogits.cols !== this.cols) {
+        throw new Error(
+          `crossEntropyLossTo grad mismatch: logits=${this.rows}x${this.cols}, grad=${gradLogits.rows}x${gradLogits.cols}.`
+        );
+      }
+    }
+    return oshpyt_cross_entropy(
+      this.ptr,
+      targetIds.ptr,
+      lossMask ? lossMask.ptr : null,
+      gradLogits ? gradLogits.ptr : null,
+      this.rows,
+      this.cols
+    );
   }
 
   sumSq(): number {

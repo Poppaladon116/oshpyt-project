@@ -180,66 +180,6 @@ function loadTensorFile(filePath: string, tensor: Tensor): void {
   tensor.upload(data);
 }
 
-function crossEntropyFromLogits(
-  logitsData: Float32Array,
-  targetData: Float32Array,
-  seqLen: number,
-  vocab: number,
-  computeGrad: boolean,
-  lossMaskData?: Float32Array
-): { loss: number; gradLogits?: Float32Array } {
-  let loss = 0;
-  let activeWeight = 0;
-  for (let t = 0; t < seqLen; t++) {
-    const w = lossMaskData ? (lossMaskData[t] > 0 ? lossMaskData[t] : 0) : 1;
-    activeWeight += w;
-  }
-
-  const gradLogits = computeGrad ? new Float32Array(seqLen * vocab) : undefined;
-  if (activeWeight <= 0) {
-    return { loss: 0, gradLogits };
-  }
-
-  for (let t = 0; t < seqLen; t++) {
-    const tokenWeight = lossMaskData ? (lossMaskData[t] > 0 ? lossMaskData[t] : 0) : 1;
-    if (tokenWeight <= 0) {
-      continue;
-    }
-
-    const normWeight = tokenWeight / activeWeight;
-    const rowStart = t * vocab;
-    const targetId = Math.floor(targetData[t]);
-    const safeTarget = Math.max(0, Math.min(targetId, vocab - 1));
-
-    let maxLogit = logitsData[rowStart];
-    for (let v = 1; v < vocab; v++) {
-      if (logitsData[rowStart + v] > maxLogit) {
-        maxLogit = logitsData[rowStart + v];
-      }
-    }
-
-    let sumExp = 0;
-    const exps = new Float32Array(vocab);
-    for (let v = 0; v < vocab; v++) {
-      const e = Math.exp(logitsData[rowStart + v] - maxLogit);
-      exps[v] = e;
-      sumExp += e;
-    }
-
-    const probTarget = exps[safeTarget] / sumExp;
-    loss -= Math.log(Math.max(probTarget, 1e-9)) * normWeight;
-
-    if (gradLogits) {
-      for (let v = 0; v < vocab; v++) {
-        const prob = exps[v] / sumExp;
-        gradLogits[rowStart + v] = (prob - (v === safeTarget ? 1 : 0)) * normWeight;
-      }
-    }
-  }
-
-  return { loss, gradLogits };
-}
-
 export function lossToPerplexity(loss: number): number {
   return Math.exp(Math.min(20, Math.max(0, loss)));
 }
@@ -355,30 +295,12 @@ export class TransformerLM {
       );
     }
 
-    const inputData = inputIds.download();
-    const tokenEmbData = this.tokenEmbedding.download();
-    const posEmbData = this.config.rope ? null : this.positionEmbedding.download();
-    const combinedData = new Float32Array(seqLen * width);
-
-    for (let t = 0; t < seqLen; t++) {
-      const tokenId = Math.floor(inputData[t]);
-      const safeTokenId = Math.max(0, Math.min(tokenId, vocab - 1));
-      const tokenRowStart = safeTokenId * width;
-      const posRowStart = t * width;
-
-      if (posEmbData) {
-        for (let d = 0; d < width; d++) {
-          combinedData[posRowStart + d] =
-            tokenEmbData[tokenRowStart + d] + posEmbData[posRowStart + d];
-        }
-      } else {
-        for (let d = 0; d < width; d++) {
-          combinedData[posRowStart + d] = tokenEmbData[tokenRowStart + d];
-        }
-      }
-    }
-
-    let hidden = Tensor.fromArray(combinedData, seqLen, width);
+    let hidden = Tensor.allocate(seqLen, width);
+    this.tokenEmbedding.embedForwardTo(
+      inputIds,
+      this.config.rope ? null : this.positionEmbedding,
+      hidden
+    );
     const layerCaches: LayerCache[] = [];
 
     for (const layer of this.layers) {
@@ -436,20 +358,8 @@ export class TransformerLM {
       throw new Error("Forward pass failed to produce logits or activation cache.");
     }
 
-    const logitsData = logits.download();
-    const targetData = targetIds.download();
-    const lossMaskData = lossMask ? lossMask.download() : undefined;
-
-    const { loss, gradLogits } = crossEntropyFromLogits(
-      logitsData,
-      targetData,
-      seqLen,
-      vocab,
-      true,
-      lossMaskData
-    );
-
-    const gradLogitsTensor = Tensor.fromArray(gradLogits!, seqLen, vocab);
+    const gradLogitsTensor = Tensor.allocate(seqLen, vocab);
+    const loss = logits.crossEntropyLossTo(targetIds, lossMask ?? null, gradLogitsTensor);
     const grads = this.backwardWithCache(inputIds, gradLogitsTensor, cache);
 
     logits.destroy();
@@ -460,23 +370,13 @@ export class TransformerLM {
   }
 
   computeEvalLoss(inputIds: Tensor, targetIds: Tensor, lossMask?: Tensor): number {
-    const seqLen = inputIds.rows;
-    const vocab = this.config.vocabSize;
-
     const { hidden, logits } = this.forwardInternal(inputIds, true, false);
     if (!logits) {
       hidden.destroy();
       throw new Error("Forward pass failed to produce logits.");
     }
 
-    const { loss } = crossEntropyFromLogits(
-      logits.download(),
-      targetIds.download(),
-      seqLen,
-      vocab,
-      false,
-      lossMask ? lossMask.download() : undefined
-    );
+    const loss = logits.crossEntropyLossTo(targetIds, lossMask ?? null, null);
 
     hidden.destroy();
     logits.destroy();
@@ -549,27 +449,12 @@ export class TransformerLM {
       throw new Error(`Prefill length ${seqLen} exceeds contextLength ${this.config.contextLength}.`);
     }
 
-    const inputData = inputIds.download();
-    const tokenEmbData = this.tokenEmbedding.download();
-    const posEmbData = this.config.rope ? null : this.positionEmbedding.download();
-    const combinedData = new Float32Array(seqLen * width);
-
-    for (let t = 0; t < seqLen; t++) {
-      const safeTokenId = Math.max(0, Math.min(Math.floor(inputData[t]), vocab - 1));
-      const tokenRowStart = safeTokenId * width;
-      const posRowStart = t * width;
-      if (posEmbData) {
-        for (let d = 0; d < width; d++) {
-          combinedData[posRowStart + d] = tokenEmbData[tokenRowStart + d] + posEmbData[posRowStart + d];
-        }
-      } else {
-        for (let d = 0; d < width; d++) {
-          combinedData[posRowStart + d] = tokenEmbData[tokenRowStart + d];
-        }
-      }
-    }
-
-    let hidden = Tensor.fromArray(combinedData, seqLen, width);
+    let hidden = Tensor.allocate(seqLen, width);
+    this.tokenEmbedding.embedForwardTo(
+      inputIds,
+      this.config.rope ? null : this.positionEmbedding,
+      hidden
+    );
     for (let i = 0; i < this.layers.length; i++) {
       const next = this.layers[i].forwardPrefillIntoKVCache(hidden, cache.layers[i]);
       hidden.destroy();
@@ -607,27 +492,14 @@ export class TransformerLM {
       throw new Error(`Position ${pos} exceeds contextLength ${this.config.contextLength}.`);
     }
 
-    const vocab = this.config.vocabSize;
     const width = this.config.embeddingWidth;
-    const safeTokenId = Math.max(0, Math.min(Math.floor(tokenId), vocab - 1));
-    const singleData = new Float32Array(width);
-    const tokenEmbRow = this.tokenEmbedding.download().subarray(
-      safeTokenId * width,
-      (safeTokenId + 1) * width
+    let hidden = Tensor.allocate(1, width);
+    this.tokenEmbedding.embedSingleTokenTo(
+      this.config.rope ? null : this.positionEmbedding,
+      hidden,
+      tokenId,
+      pos
     );
-    if (this.config.rope) {
-      singleData.set(tokenEmbRow);
-    } else {
-      const posEmbRow = this.positionEmbedding.download().subarray(
-        pos * width,
-        (pos + 1) * width
-      );
-      for (let d = 0; d < width; d++) {
-        singleData[d] = tokenEmbRow[d] + posEmbRow[d];
-      }
-    }
-
-    let hidden = Tensor.fromArray(singleData, 1, width);
     for (let i = 0; i < this.layers.length; i++) {
       const next = this.layers[i].forwardStepWithKVCache(hidden, pos, cache.layers[i]);
       hidden.destroy();
@@ -706,35 +578,12 @@ export class TransformerLM {
       gradHidden = nextGrad;
     }
 
-    // Embedding gradients
-    const gradHiddenData = gradHidden.download();
-    const inputData = inputIds.download();
-    const tokenGradData = grads.tokenEmbedding.download();
-    const posGradData = this.config.rope ? null : grads.positionEmbedding.download();
-
-    for (let t = 0; t < seqLen; t++) {
-      const tokenId = Math.floor(inputData[t]);
-      const safeTokenId = Math.max(0, Math.min(tokenId, vocab - 1));
-      const rowStart = t * width;
-      const tokenRowStart = safeTokenId * width;
-
-      if (posGradData) {
-        for (let d = 0; d < width; d++) {
-          const g = gradHiddenData[rowStart + d];
-          tokenGradData[tokenRowStart + d] += g;
-          posGradData[rowStart + d] += g;
-        }
-      } else {
-        for (let d = 0; d < width; d++) {
-          tokenGradData[tokenRowStart + d] += gradHiddenData[rowStart + d];
-        }
-      }
-    }
-
-    grads.tokenEmbedding.upload(tokenGradData);
-    if (posGradData) {
-      grads.positionEmbedding.upload(posGradData);
-    }
+    // Native embedding gradient scatter (accumulates on top of tied output grads)
+    grads.tokenEmbedding.embedBackwardFrom(
+      inputIds,
+      gradHidden,
+      this.config.rope ? null : grads.positionEmbedding
+    );
     gradHidden.destroy();
 
     return grads;
