@@ -13,6 +13,8 @@
     "train": "tsx rnn_dev/train_transformer.ts",
     "train:sft": "tsx rnn_dev/train_transformer.ts --stage sft",
     "train:2stage": "tsx rnn_dev/train_transformer.ts --stage 2stage",
+    "train:scale": "tsx rnn_dev/train_transformer.ts --stage 2stage --layers 12 --width 256 --heads 8 --ctx 256 --epochs 10 --sft-epochs 6",
+    "train:24l": "tsx rnn_dev/train_transformer.ts --stage 2stage --layers 24 --width 256 --heads 8 --ctx 256 --epochs 10 --sft-epochs 6",
     "distill": "tsx rnn_dev/distill_dataset.ts",
     "sample": "tsx rnn_dev/sample_transformer.ts",
     "serve": "tsx rnn_dev/server_transformer.ts",

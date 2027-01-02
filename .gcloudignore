@@ -5,6 +5,7 @@ rnn_dev/node_modules/
 rnn_dev/dist/
 rnn_dev/backups/
 rnn_dev/models/
+models/oshpyt_transformer_v1_pretrain/
 dist/
 coverage/
 .env

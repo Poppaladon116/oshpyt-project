@@ -44,6 +44,13 @@ function parseCliArgs(argv: string[]) {
   let lr: number | undefined;
   let sftLr: number | undefined;
   let skipPretrainIfExists = false;
+  let maxVocabSize = BASE_CONFIG.maxVocabSize;
+  let contextLength = BASE_CONFIG.contextLength;
+  let embeddingWidth = BASE_CONFIG.embeddingWidth;
+  let attentionHeads = BASE_CONFIG.attentionHeads;
+  let layerCount = BASE_CONFIG.layerCount;
+  let feedForwardWidth: number | undefined;
+  let batchSize = BASE_CONFIG.batchSize;
 
   for (let i = 0; i < args.length; i++) {
     const tok = args[i];
@@ -70,6 +77,20 @@ function parseCliArgs(argv: string[]) {
       lr = Number(args[++i]);
     } else if (tok === "--sft-lr" && args[i + 1]) {
       sftLr = Number(args[++i]);
+    } else if (tok === "--vocab" && args[i + 1]) {
+      maxVocabSize = Number(args[++i]);
+    } else if ((tok === "--ctx" || tok === "--context") && args[i + 1]) {
+      contextLength = Number(args[++i]);
+    } else if (tok === "--width" && args[i + 1]) {
+      embeddingWidth = Number(args[++i]);
+    } else if (tok === "--heads" && args[i + 1]) {
+      attentionHeads = Number(args[++i]);
+    } else if (tok === "--layers" && args[i + 1]) {
+      layerCount = Number(args[++i]);
+    } else if (tok === "--ffn" && args[i + 1]) {
+      feedForwardWidth = Number(args[++i]);
+    } else if (tok === "--batch-size" && args[i + 1]) {
+      batchSize = Number(args[++i]);
     } else if (tok === "--sft-mask") {
       sftMask = true;
     } else if (tok === "--skip-pretrain") {
@@ -91,6 +112,13 @@ function parseCliArgs(argv: string[]) {
     lr,
     sftLr,
     skipPretrainIfExists,
+    maxVocabSize,
+    contextLength,
+    embeddingWidth,
+    attentionHeads,
+    layerCount,
+    feedForwardWidth: feedForwardWidth ?? embeddingWidth * 4,
+    batchSize,
   };
 }
 
@@ -111,6 +139,13 @@ async function main(): Promise<void> {
         pretrainModelDir: opts.initFromDir,
         skipPretrainIfExists: opts.skipPretrainIfExists,
         ...BASE_CONFIG,
+        maxVocabSize: opts.maxVocabSize,
+        contextLength: opts.contextLength,
+        embeddingWidth: opts.embeddingWidth,
+        attentionHeads: opts.attentionHeads,
+        layerCount: opts.layerCount,
+        feedForwardWidth: opts.feedForwardWidth,
+        batchSize: opts.batchSize,
         pretrainEpochs: opts.epochs ?? 12,
         pretrainLearningRate: opts.lr ?? 0.0025,
         sftEpochs: opts.sftEpochs ?? 6,
@@ -161,6 +196,13 @@ async function main(): Promise<void> {
       initFromModelDir: initFrom,
       sftMasking,
       ...BASE_CONFIG,
+      maxVocabSize: opts.maxVocabSize,
+      contextLength: opts.contextLength,
+      embeddingWidth: opts.embeddingWidth,
+      attentionHeads: opts.attentionHeads,
+      layerCount: opts.layerCount,
+      feedForwardWidth: opts.feedForwardWidth,
+      batchSize: opts.batchSize,
       epochs: opts.epochs ?? (isSft ? 6 : 12),
       learningRate: opts.lr ?? (isSft ? 0.0005 : 0.0025),
     },
